@@ -3,24 +3,66 @@
 *.user
 *.suo
 *.vcxproj.user
+*.VC.db
+*.VC.VC.opendb
+ipch/
+*.aps
 
 # 编译输出。可执行文件在 bin 里，提交实验时单独拷贝，不放进仓库。
 bin/
 obj/
 **/Generated Files/
+x64/
+Win32/
+Debug/
+Release/
+*.obj
+*.pch
+*.ilk
+*.exp
+*.idb
 
 # 调试符号
 *.pdb
 *.iobj
 *.ipdb
 
-# LaTeX 中间文件。pdf 和 figure 保留。
+# NuGet
+packages/
+*.nupkg
+
+# LaTeX 中间文件。pdf 和 figure/ 保留。
 *.aux
 *.log
 *.out
 *.toc
+*.lof
+*.lot
+*.bbl
+*.blg
+*.nav
+*.snm
+*.vrb
+*.idx
+*.ilg
+*.ind
+*.bcf
+*.run.xml
+*.aex
+*.pyg
 *.synctex.gz
+*.synctex(busy)
 *.fdb_latexmk
 *.fls
 *.xdv
 _minted-*/
+
+# 本地解压的测试环境和打好的提交压缩包。
+lab3/testenv/
+*.zip
+
+# 系统杂项
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.DS_Store

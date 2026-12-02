@@ -1,0 +1,422 @@
+\documentclass[10.5pt,a4paper,UTF8]{article}
+\usepackage{geometry}
+\geometry{margin=1in}
+\usepackage{booktabs}
+\usepackage{minted}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usetikzlibrary{automata,positioning,arrows.meta}
+\usepackage{enumitem}
+\usepackage{hyperref}
+\usepackage{fontspec}
+\usepackage{ctex}
+
+\setmonofont{JetBrainsMono-Regular.ttf}[ItalicFont=JetBrainsMono-Italic.ttf,Path=C:/Users/31515/AppData/Local/Microsoft/Windows/Fonts/]
+\setminted{breaklines=true, breakanywhere=true, style=colorful, fontsize=\fontsize{9pt}{11}, linenos=true}
+
+\title{计算机网络实验3\\基于UDP服务的可靠传输协议设计与编程实现}
+\author{鲁昕宁 2414015}
+\date{\today}
+
+\begin{document}
+\begin{titlepage}
+\maketitle
+\end{titlepage}
+
+\section{实验目的}
+本实验在用户空间基于 UDP 数据报服务，设计并实现一套面向连接的可靠传输协议。具体目标如下：
+\begin{enumerate}[leftmargin=2em]
+    \item 实现连接的建立与关闭，并处理校验和错误、对端复位、重传次数耗尽等异常；
+    \item 采用因特网校验和完成差错检测；
+    \item 支持流水线发送，以选择确认指示缺失序号，仅对缺失序号进行重传；
+    \item 将发送窗口与接收窗口设为相同固定大小，完成流量控制。
+\end{enumerate}
+业务数据仅自发送端流向接收端，连接控制信息在两个方向上交互。
+
+\section{实验环境}
+程序采用 C++17 编写，传输层使用 \texttt{SOCK\_DGRAM} 套接字，协议号为 \texttt{IPPROTO\_UDP}。网络接口仅调用 Winsock 基本 API，包括 \texttt{WSAStartup}、\allowbreak\texttt{socket}、\allowbreak\texttt{bind}、\allowbreak\texttt{sendto}、\allowbreak\texttt{recvfrom}、\allowbreak\texttt{select}、\allowbreak\texttt{closesocket} 与 \texttt{inet\_pton}，未使用 CSocket 等二次封装类。
+
+图形化界面为 WinUI 3。编译环境为 Visual Studio 2022 Professional，平台工具集 v143，Windows SDK \texttt{10.0.22621.0}，Windows App SDK 1.6。可执行程序包括：发送端 \texttt{rdt\_sender.exe}（\texttt{bin/sender}）、接收端 \texttt{rdt\_receiver.exe}（\texttt{bin/receiver}）、环回测试 \texttt{rdt\_loopback.exe}（\texttt{bin/loopback}）、经 Router 的文件测试 \texttt{rdt\_filetest.exe}（\texttt{bin/filetest}）。课程测试环境提供 Router 程序及 \texttt{helloworld.txt}、\texttt{1.jpg}、\texttt{2.jpg}、\texttt{3.jpg} 等样例文件。
+
+\section{协议设计}
+\subsection{设计目标与基本约定}
+UDP 只提供无连接、不可靠的数据报服务，报文可能丢失、重复或乱序，也不保证按序交付。本协议在用户空间、在 UDP 之上补齐面向连接的可靠传输，使应用看到的是一条单向字节流。设计遵循四条约定。
+
+\begin{enumerate}[leftmargin=2em]
+    \item 业务数据只从发送端流向接收端。SYN、SYNACK、ACK、SACK、FIN、FINACK 和 RST 在两个方向上交换，接收端不向发送端发送 DATA。
+    \item 可靠性由序号、选择确认和重传共同保证。接收端只按序把字节交给应用，失序数据先缓存在接收窗口内。
+    \item 流量控制使用固定窗口。发送窗口与接收窗口大小同为 $W=4$，发送端未确认段的数量不超过 4。
+    \item 差错检测覆盖整个段。校验失败的段在进入状态机之前丢弃，连接状态保持不变。
+\end{enumerate}
+
+协议实体有两个。接收端先在约定端口上等待。发送端绑定临时端口，并把对端地址固定为接收端或实验用 Router。初始序号取常数 1，记为 $S_0$。固定初值使日志中的窗口边界每次从同一位置开始，便于核对握手、数据和关闭是否衔接。序号空间为 32 位无符号整数，按到达 $2^{32}$ 后回绕的模运算比较；本实验的传输长度远小于序号空间，回绕不会出现。
+
+发送端维护发送窗口左沿 $send\_base$ 和下一待分配序号 $next\_seq$。窗口写成左闭右开区间 $[send\_base,\ send\_base+W)$。接收端维护接收窗口左沿 $rcv\_base$，窗口为 $[rcv\_base,\ rcv\_base+W)$。$rcv\_base$ 的含义是下一个尚未按序交付的序号。
+
+\subsection{段格式}
+每个 UDP 载荷恰好承载一个可靠传输段。段头 12 字节，多字节整数使用网络字节序。负载最长 8192 字节，段全长低于课程 Router 的 15000 字节转发上限。窗口演示和环回测试把单段负载上限设为 32 字节，使一次应用发送拆成多个段，流水线和选择确认都能出现在日志中。经 Router 传输实验文件时，把该上限提高到 8192 字节，减少报文数量。
+
+\begin{table}[htbp]
+\centering
+\caption{段头部}
+\label{tab:header}
+\begin{tabular}{llp{7.2cm}}
+\toprule
+偏移 & 长度 & 含义 \\
+\midrule
+0 & 1 & 协议标识 \texttt{0x52}，字符 R \\
+1 & 1 & 协议标识 \texttt{0x44}，字符 D \\
+2 & 1 & 版本，当前为 1 \\
+3 & 1 & 类型 \\
+4 & 4 & 序号 \\
+8 & 2 & 负载长度 \\
+10 & 2 & 校验和，覆盖段头和负载 \\
+12 & 可变 & 负载 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+偏移 0 和偏移 1 组成协议标识，固定为 \texttt{0x52}、\texttt{0x44}，也就是字符 R、D。协议标识和版本用来确认该报文属于本协议。二者任一不符，整段丢弃。负载长度必须等于 UDP 载荷长度减去 12，并且不得超过 8192。长度字段与实际载荷不一致时，解码失败，该段同样丢弃。这样可以拒绝截断或拼接错误的数据报。
+
+序号字段的含义由类型决定，见表~\ref{tab:type}。SYN、SYNACK 和握手 ACK 使用 $S_0$。DATA 从 $S_0+1$ 起按发送顺序连续编号，每个 DATA 占用一个序号，序号增加 1，与负载字节数无关。FIN 占用数据之后的下一个序号。SACK 的序号字段填写 $rcv\_base$，表示累积确认的左沿。FINACK 的序号与它所确认的 FIN 相同。RST 携带触发复位的那个序号，便于日志定位。
+
+\begin{table}[htbp]
+\centering
+\caption{段类型与序号字段}
+\label{tab:type}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{clll}
+\toprule
+类型值 & 名称 & 方向 & 序号字段 \\
+\midrule
+1 & SYN & 发送端到接收端 & 初始序号 $S_0$ \\
+2 & SYNACK & 接收端到发送端 & 回显 SYN 的序号 \\
+3 & ACK & 发送端到接收端 & 回显 $S_0$，完成握手 \\
+4 & SACK & 接收端到发送端 & $rcv\_base$ \\
+5 & DATA & 发送端到接收端 & 该数据段的序号 \\
+6 & FIN & 发送端到接收端 & 数据结束后的下一序号 \\
+7 & FINACK & 接收端到发送端 & 所确认 FIN 的序号 \\
+8 & RST & 双向 & 触发复位的序号 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+SACK 的负载固定为 4 字节，内容是大端位掩码，见第~\ref{sec:sack} 节。其余控制段的负载为空。DATA 的负载是应用字节流的一个切片。
+
+\inputminted[firstline=20,lastline=40,linenos,firstnumber=20]{cpp}{shared/protocol.h}
+
+\subsection{差错检测}
+每个段使用因特网校验和，计算范围是段头和负载。发送时先把偏移 10 的两字节写成 0，再按 16 位大端字从偏移 0 累加到段尾。16 位加法产生的进位折回低 16 位，直到高位为 0，最后取反，写入校验和字段。段长为奇数时，最后一个字节放在高 8 位，低 8 位补 0。接收端对收到的整段再做一次同样的求和。因特网校验和的性质是：发送端写入的是和的反码，接收端把反码加回去之后，正确的段得到全 1，取反后为 0。因此接收端只接受求和结果为 0 的段。
+
+该检查放在状态机之前。校验和错误、协议标识不符、版本错误或长度不一致，都只增加丢弃计数并写日志，不改变 $send\_base$、$rcv\_base$ 和连接阶段。发送端仍按原定时器重传未被确认的段。这样，Router 或链路上的比特错误不会被当成合法的确认或数据。
+
+\inputminted[firstline=32,lastline=49,linenos,firstnumber=32]{cpp}{shared/protocol.cpp}
+
+编码时先写入协议标识、版本、类型、序号和长度，校验和位置保持为 0，拷入负载后再回填计算结果。解码按协议标识、版本、整段校验和、负载长度的顺序检查。
+
+\inputminted[firstline=80,lastline=110,linenos,firstnumber=80]{cpp}{shared/protocol.cpp}
+
+\subsection{连接建立}
+接收端在进入已连接状态之前只接受 SYN。发送端发出 SYN 后，把该段放入飞行表，序号为 $S_0$，发送窗口为 $[S_0,\ S_0+W)$。在 $S_0=1$、$W=4$ 时，这个区间是 $[1,5)$。
+
+接收端收到 SYN 后做四件事：把 $rcv\_base$ 设为 SYN 序号加 1，清空失序缓存和上一轮的 FIN 记录，置已连接标志，并回送 SYNACK。SYNACK 的序号等于 SYN 的序号。此时接收窗口是 $[2,6)$，第一个 DATA 必须使用序号 2。
+
+发送端收到序号为 $S_0$ 的 SYNACK 后，把飞行表中的 SYN 标为已确认，窗口左沿滑过 $S_0$，再发送握手 ACK。这个 ACK 只完成握手，不进入飞行表，也不占用新的序号。此后发送端进入已连接状态，$next\_seq$ 从 2 开始分配 DATA。SYN 若丢失，按第~\ref{sec:retx} 节的超时规则重传；收到匹配的 SYNACK 后不再重传。
+
+接收端在已连接状态下若再收到 SYN，视为一次新的连接请求：重新设置 $rcv\_base$，清空缓存，并再次回复 SYNACK。因此接收端可以在不重启进程的情况下连续服务多次传输。握手完成前到达的 DATA、FIN 和 SACK 一律忽略。
+
+\subsection{数据传输与流量控制}
+应用提交的字节先进入发送端的待发队列。发送端在已连接且尚未发出 FIN 时，从队列首部按当前负载上限切段。每切出一段，就分配 $next\_seq$ 的当前值，然后把 $next\_seq$ 加 1。发送条件是
+\[
+    next\_seq < send\_base + W .
+\]
+因此飞行表中未确认的 SYN、DATA 和 FIN 合计不超过 $W$ 段。接收端每确认一段，$send\_base$ 才向前滑动，发送端才能继续切下一段。窗口满时，新的应用数据留在队列中，直到 SACK 或超时处理释放序号。
+
+接收端只缓存序号 $s$ 满足 $rcv\_base \le s < rcv\_base+W$ 的 DATA。窗口内第一次出现的序号写入缓存；同一序号再次到达时保留已有副本，避免重复交付。序号小于 $rcv\_base$ 的 DATA 是已经被交付过的重传，序号大于等于 $rcv\_base+W$ 的 DATA 超出接收能力，二者都丢弃负载。无论是否接收负载，只要当前处于已连接状态，接收端都回复一条描述当前窗口的 SACK，使发送端知道左沿和空洞。
+
+交付只发生在序号恰好等于 $rcv\_base$ 的时候。接收端循环取出这个序号上的字节，交给应用，删除缓存项，并把 $rcv\_base$ 加 1。失序段留在缓存中，直到前面的空洞被补上。应用因此观察到的是一条连续字节流，段边界和到达顺序不会暴露给应用。
+
+\subsection{选择确认}
+\label{sec:sack}
+每处理完一个 DATA，接收端发送一条 SACK。SACK 同时携带累积信息和选择信息。
+
+序号字段等于 $rcv\_base$。发送端把所有序号小于该值的飞行段标为已确认，这是累积确认。负载的 4 字节按大端解释为位掩码 $M$。第 $i$ 位（$i=0,1,2,3$）为 1，表示序号 $rcv\_base+i$ 已经在接收缓存中，但因为前面仍有空洞而尚未交付。$i=0$ 对应 $rcv\_base$ 本身。该位为 1 只会出现在空洞刚刚被补齐、交付循环尚未把它取走的瞬间；正常发出的 SACK 中，左沿上的段已经交付，第 0 位为 0。掩码为 0 表示左沿之后没有失序段。
+
+\begin{table}[htbp]
+\centering
+\caption{窗口大小为 4 时，序号 4 缺失的选择确认}
+\label{tab:mask}
+\small
+\begin{tabular}{llll}
+\toprule
+已缓存序号 & $rcv\_base$ & 置位的位 & 掩码 \\
+\midrule
+5 & 4 & 第 1 位 & \texttt{0x2} \\
+5、6 & 4 & 第 1、2 位 & \texttt{0x6} \\
+5、6、7 & 4 & 第 1、2、3 位 & \texttt{0xE} \\
+4 至 7 均已按序交付 & 8 & 无 & \texttt{0x0} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+表~\ref{tab:mask} 对应实验中观察到的过程。序号 4 丢失，5、6、7 依次到达。接收端不能交付这三段，左沿保持为 4，掩码由 \texttt{0x2} 变为 \texttt{0x6}，再变为 \texttt{0xE}。发送端只把序号 4 标为缺失，并只重传这一段。序号 4 到达后，接收端连续交付 4、5、6、7，$rcv\_base$ 变为 8，下一条 SACK 的掩码回到 \texttt{0x0}。
+
+发送端处理一条 SACK 时先按左沿和掩码更新飞行表，再滑动 $send\_base$。滑动只删除左沿上已经确认的段，一次可以连续滑过多个段。随后检查空洞：若某个未确认序号小于“已确认序号的最大值加 1”，说明它后面已经有段被掩码确认，这个序号就是选择重传的对象。每个这样的空洞只做一次快速重传，避免同一条 SACK 的重复到达造成重传风暴。快速重传若再次丢失，改由超时重传负责。
+
+\inputminted[firstline=65,lastline=83,linenos,firstnumber=65]{cpp}{shared/receiver.cpp}
+
+\inputminted[firstline=200,lastline=252,linenos,firstnumber=200]{cpp}{shared/sender.cpp}
+
+\subsection{确认重传}
+\label{sec:retx}
+发送端为每个未确认段记录最近一次发送时刻和已重传次数。重传有两条路径，二者都只重传缺失序号上的段。
+
+快速重传由 SACK 触发，条件是后方序号已经被掩码确认，而前方序号仍未确认。它不等待定时器，用于尽快填上流水线中的空洞。
+
+超时重传周期性地检查飞行表。某个未确认段自最近一次发送起经过的时间达到 400\,ms 时，立即重传该段，并刷新它的发送时刻。多个段同时超时就各自重传，后一个段不需要等待前一个段确认。因此超时机制也能覆盖快速重传没有触发的情况，例如窗口内最后一段丢失、后面还没有新的 SACK 可以证明空洞。
+
+同一序号的重传次数达到 12 次后，发送端认为对端或路径已经不可用：先发送 RST，再把本次连接标为失败。SYN、DATA 和 FIN 使用同一套次数上限。握手 ACK 和 SACK 不进入飞行表。握手 ACK 丢失时，发送端的 SYN 仍会超时重传，接收端再次回复 SYNACK，发送端再次发送 ACK。SACK 丢失时，发送端稍后超时重传 DATA，接收端收到重复或新的 DATA 后会再发 SACK。
+
+\subsection{连接关闭}
+关闭保持数据单向的约定。发送端只有在待发队列为空、并且 $send\_base = next\_seq$ 时发送 FIN。这两个条件一起表示：队列中的字节都已经分段，飞行表中的 DATA 也都已经确认。FIN 使用 $next\_seq$ 的当前值，随后 $next\_seq$ 加 1。FIN 与 DATA 一样进入飞行表，受窗口和超时重传约束。
+
+接收端收到 FIN 后分三种情况。FIN 序号小于 $rcv\_base$，说明这个 FIN 已经按序处理过，直接再回复一次 FINACK。FIN 序号位于接收窗口内、但大于 $rcv\_base$，说明它前面还有未交付的 DATA，先记下 FIN 序号，暂不关闭。此后每交付一段都检查左沿是否追上该序号。FIN 序号等于 $rcv\_base$ 时，它前面的数据已经全部交付，接收端发送 FINACK，清空缓存，通知应用连接关闭，并继续监听。
+
+发送端收到序号匹配的 FINACK 后，把 FIN 标为已确认，滑过该序号，结束本次连接。FINACK 丢失时，FIN 超时重传。接收端因为保存了已确认的 FIN 序号，能够在已经离开已连接状态之后，仍然认出这个重复 FIN 并再次发送 FINACK。这样关闭不会因为一次确认丢失而停在半关闭状态。
+
+\subsection{异常处理}
+校验和或段格式错误只导致丢段，不改变连接阶段，已在差错检测一节说明。
+
+任一端收到 RST，都放弃当前连接的缓存和飞行状态。接收端回到等待 SYN 的状态，已经监听的套接字保持打开。发送端把连接标为失败，并把复位原因交给界面。RST 本身不进入飞行表，也不要求对端再次确认。
+
+发送端在重传次数用尽时主动发送 RST。接收端据此停止为这条连接缓存失序数据，避免旧序号滞留到下一次连接。新的 SYN 到达后，接收端重新计算 $rcv\_base$，旧连接的序号不再被接受。
+
+\subsection{状态机}
+发送端和接收端的行为可以画成两张有限状态机，记法与自顶向下方法中可靠数据传输状态机相同：圆圈是状态，箭头上的文字写成“事件 / 动作”。校验和或段格式错误不画成转移，因为这类段在进入状态机之前就被丢弃。发送端的“已连接”状态内部仍按窗口做流水线发送，一条自环概括窗口内的发送、选择确认和超时重传。
+
+\begin{figure}[htbp]
+    \centering
+    \resizebox{0.98\textwidth}{!}{%
+    \begin{tikzpicture}[
+        >=Stealth,
+        shorten >=1pt,
+        node distance=2.15cm and 3.15cm,
+        every state/.style={draw, thick, minimum width=1.85cm, minimum height=1.2cm, inner sep=2pt, font=\small, align=center},
+        lbl/.style={font=\scriptsize, align=center, inner sep=1pt}
+    ]
+        \node[state, initial, initial text={}, initial where=above] (idle) {空闲};
+        \node[state, right=of idle] (syn) {等待\\SYNACK};
+        \node[state, right=of syn] (open) {已连接};
+        \node[state, right=of open] (fin) {等待\\FINACK};
+        \node[state, below=2.5cm of fin] (fail) {失败};
+
+        \path[->, thick]
+            (idle) edge node[lbl, above] {请求连接 / 发送 SYN} (syn)
+            (syn) edge node[lbl, above] {收到 SYNACK / 发送 ACK} (open)
+            (open) edge node[lbl, above, xshift=4pt] {关闭 / 发送 FIN} (fin)
+            (fin) edge[out=110, in=70, looseness=0.7] node[lbl, above] {收到 FINACK / 结束连接} (idle)
+            (syn) edge[loop above] node[lbl] {超时 / 重传 SYN} ()
+            (open) edge[loop below] node[lbl, below=8pt] {有数据 / 发送 DATA\\收到 SACK / 滑动并选择重传\\超时 / 重传未确认段} ()
+            (fin) edge[loop above] node[lbl] {超时 / 重传 FIN} ()
+            (fin) edge node[lbl, left] {重传用尽或收到 RST /\\发送 RST} (fail);
+    \end{tikzpicture}}
+    \caption{发送端状态机。已连接状态上的自环包含流水线发送、选择确认和超时重传。等待 SYNACK 和已连接在重传达到 12 次或收到 RST 时，同样进入失败。}
+    \label{fig:fsm-sender}
+\end{figure}
+
+\begin{figure}[htbp]
+    \centering
+    \begin{tikzpicture}[
+        >=Stealth,
+        shorten >=1pt,
+        node distance=2.2cm and 4.6cm,
+        every state/.style={draw, thick, minimum width=2.1cm, minimum height=1.15cm, inner sep=2pt, font=\small, align=center},
+        lbl/.style={font=\scriptsize, align=center, inner sep=1pt}
+    ]
+        \node[state, initial, initial text={}, initial where=above] (wait) {等待连接};
+        \node[state, right=of wait] (conn) {已连接};
+
+        \path[->, thick]
+            (wait) edge[bend left=18] node[lbl, above] {收到 SYN / 发送 SYNACK\\左沿设为序号加 1} (conn)
+            (conn) edge[bend left=18] node[lbl, below] {FIN 与左沿对齐 / 发送 FINACK\\或收到 RST / 清空缓存} (wait)
+            (wait) edge[loop above] node[lbl, above] {重复 FIN / 再发送 FINACK} ()
+            (conn) edge[loop above] node[lbl, above] {收到 DATA / 缓存、按序交付、发送 SACK\\收到未对齐的 FIN / 记下 FIN 序号} ();
+    \end{tikzpicture}
+    \caption{接收端状态机。连接关闭或收到 RST 后回到等待连接，套接字继续监听。}
+    \label{fig:fsm-receiver}
+\end{figure}
+
+发送端从空闲出发，经等待 SYNACK 进入已连接；全部数据确认后进入等待 FINACK，收到 FINACK 回到空闲，可以开始下一次连接。接收端大部分时间停在已连接，每收到一个 DATA 都用 SACK 描述当前窗口。FIN 只有在序号等于接收窗口左沿时才结束本次连接。两端任一时刻收到 RST，或发送端某一序号重传达到 12 次，都离开当前连接。
+
+\section{实现方法}
+\subsection{源码目录}
+实现上采用协议层与界面层分离的结构，发送端与接收端工程共享 \texttt{shared} 目录中的协议实现。
+
+\begin{minted}{text}
+lab3/
+  Reliable.sln          发送端、接收端和环回测试
+  build.bat             调用 MSBuild 生成 Release x64
+  shared/
+    protocol.*          段格式、校验和、编解码
+    udp_socket.*        数据报套接字和丢包模拟
+    sender.*            发送端状态机
+    receiver.*          接收端状态机
+  sender/               发送端窗口
+  receiver/             接收端窗口
+  tests/loopback.cpp    环回测试
+\end{minted}
+
+\texttt{UdpSocket} 在构造时完成 \texttt{WSAStartup} 与 \texttt{socket} 初始化。接收端绑定用户指定端口，并在收到数据报时依据源地址更新对端信息，从而支持发送端使用临时端口。发送端握手前绑定端口 0，再通过 \texttt{set\_peer} 指定对端。读端采用 \texttt{select} 实现超时等待；超时返回后，发送端检查重传定时器，接收端继续监听。报文发出前经 \texttt{encode} 封装，收到后由 \texttt{decode} 解析。
+
+\subsection{发送端}
+发送端维护独立工作线程。界面线程仅提交连接、发送与关闭请求，避免 \texttt{connect} 与 \texttt{close} 阻塞界面。工作线程状态机包括空闲、正在连接、已连接、完成与失败五种状态。
+
+\texttt{send} 仅在已连接状态下把字节写入待发队列。工作线程在持锁条件下按当前负载上限分段并递增序号，只要下一序号仍处于发送窗口内，即调用 \texttt{sendto} 发送。输入框中的文字按 32 字节分段；通过「发送文件」发出的 txt 和图片按 8192 字节分段。日志回调仅向界面线程投递文本，回调中不得再进入发送接口，以免在同一把互斥锁上发生死锁。
+
+收到关闭请求后，工作线程继续发送队列中的剩余数据。当待发队列为空且发送窗口左沿等于下一待发序号时，认定数据已全部确认，随即发送 FIN。FIN 占用独立序号并纳入飞行表，支持超时重传；收到 FINACK 后滑动窗口并结束本次连接。
+
+\subsection{接收端}
+接收端在 \texttt{listen} 中启动线程并完成 \texttt{bind}。收到 SYN 时将左沿设为序号加 1，清空缓存并返回 SYNACK。窗口内的 DATA 按序号存入 \texttt{std::map}；交付逻辑循环从 $rcv\_base$ 起连续取出已就绪段上交应用，并推进左沿。失序段暂存于 map，待空洞补齐后再交付。
+
+若 FIN 序号等于当前左沿，表明其前数据已交付完毕，接收端发送 FINACK 并提示“连接已关闭，继续等待”。若 FIN 位于窗口内但前方仍有空洞，则暂存 FIN 序号，待左沿追上后再发送 FINACK。连接关闭后监听线程不退出；对重复 FIN 仍回复 FINACK，新的 SYN 可开启下一轮传输。
+
+\subsection{界面与使用方法}
+\label{sec:ui}
+发送端窗口有两行操作。第一行是地址、端口、丢包率，以及「建立连接」「发送」「关闭连接」。第二行是「选择文件」和「发送文件」，旁边显示已选文件名。中部文本框只服务于「发送」；「发送文件」读取磁盘上的 txt、jpg、jpeg 或 png。文件内容前附加 8 字节标记 \texttt{RDT1FILE}、文件名长度和文件名，接收端据此还原文件名并区分图片与文本。默认端口是 9103，发送端默认丢包率是 20\%。
+
+接收端窗口有端口、丢包率、「开始等待」「停止」和「保存」。收到输入框文本时，上方显示按序拼出的文字。收到带文件标记的数据后，文本文件显示正文，图片显示预览，状态行给出原文件名和字节数。点「保存」把去掉标记后的文件内容写到所选路径，建议文件名沿用发送端的原名。接收端默认丢包率是 0。
+
+直接在本机互传时，两端端口填同一个值。先在接收端点「开始等待」，再在发送端点「建立连接」。发送文字时点「发送」，发送样例文件时先点「选择文件」，再点「发送文件」，最后点「关闭连接」。经过 Router 时，接收端仍监听 9103，丢包率填 0。Router 的地址和端口填 \texttt{127.0.0.1} 与 \texttt{9102}，服务器地址和端口填 \texttt{127.0.0.1} 与 \texttt{9103}，丢包率和延时按实验要求填写后点「确定」。此后若只改丢包率或延时，点「修改」；地址和端口在第一次确定后不能再改。发送端地址填 \texttt{127.0.0.1}，端口填 \texttt{9102}，丢包率填 0，使报文的丢失和延时只来自 Router。单段长度不超过 Router 的 15000 字节上限。
+
+协议线程不直接访问界面控件。日志与状态更新通过 \texttt{DispatcherQueue} 投递至界面线程执行。窗口关闭时先终止连接相关线程，再释放发送端或接收端对象。
+
+界面中的丢包率是测试辅助，位于 \texttt{send\_segment}，不属于协议本身。丢包率大于 0 时，序号 4 的第一个 DATA 被固定丢弃，日志写明是在制造窗口空洞；其余段按设定比例随机丢弃，调用方仍得到发送成功，丢失由确认和超时发现。丢包率上限是 80\%。经 Router 传文件时把这一项设为 0。
+
+\section{运行结果}
+\subsection{环回测试}
+环回程序在 \texttt{127.0.0.1:19103} 上传输测试串“你好，选择确认。Reliable transfer over UDP. ”及 8 段 \texttt{0123456789abcdef}，合计 180 字节，划分为 6 个 DATA 段（5 段长 32 字节，1 段长 20 字节）。两端丢包率均设为 20\%。校验和测试首先验证合法段编解码一致，再人为翻转末字节，解码应失败。
+
+关键过程如下：握手完成后，序号 4 被主动丢弃以制造空洞。接收端左沿停留在 4，随后序号 5、6、7 进入缓存，掩码依次由 \texttt{0x2} 增至 \texttt{0x6}、\texttt{0xE}。发送端对序号 4 实施选择重传，该次仍遭随机丢弃，超时后进行第 2 次重传并成功。左沿滑动至 8，掩码恢复为 \texttt{0x0}。FIN 序号为 8；FINACK 丢失一次，经 FIN 超时重传后，接收端对重复 FIN 再次回复 FINACK。
+
+\begin{table}[htbp]
+\centering
+\caption{环回测试中与序号 4 有关的记录}
+\label{tab:sack}
+\small
+\begin{tabular}{ll}
+\toprule
+方向 & 记录 \\
+\midrule
+发送端 & 模拟丢弃 DATA seq=4，制造一个窗口空洞 \\
+接收端 & 发送 SACK 左沿=4 掩码=\texttt{0x2} \\
+接收端 & 发送 SACK 左沿=4 掩码=\texttt{0x6} \\
+接收端 & 发送 SACK 左沿=4 掩码=\texttt{0xE} \\
+发送端 & 选择重传 DATA seq=4 \\
+发送端 & 超时重传 DATA seq=4 第 2 次 \\
+接收端 & 发送 SACK 左沿=8 掩码=\texttt{0x0} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+统计结果为：发送 DATA 6 段，重传 3 次，收到 SACK 6 条；接收端发出 SACK 6 条，校验和丢弃 0 次。接收字节与发送字节一致，程序输出 \texttt{PASS}。三次重传中，两次对应序号 4 的 DATA，一次对应 FINACK 丢失后的 FIN。
+
+\subsection{窗口演示}
+这一次只使用输入框。接收端丢包率为 0，发送端为 20\%，两端端口都是 9103。输入文本比环回样例短，十六进制部分拆成 4 个 DATA 段，数据段到序号 5，FIN 序号为 6。接收端还原的文字与输入框一致。日志中序号 5 先于序号 4 到达，当时 SACK 左沿为 4、掩码为 \texttt{0x2}，发送端只重传序号 4。左沿滑到 6、掩码回到 \texttt{0x0} 后，按 FIN 和 FINACK 关闭。见图~\ref{fig:sender} 和图~\ref{fig:receiver}。文件传输使用同一对窗口上的「选择文件」「发送文件」和「保存」，步骤见第~\ref{sec:ui} 节。
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.92\textwidth]{figure/sender.png}
+    \caption{发送端在 20\% 丢包条件下完成传输与连接关闭，日志可见对序号 4 的选择重传。}
+    \label{fig:sender}
+\end{figure}
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.92\textwidth]{figure/receiver.png}
+    \caption{接收端按序显示交付文本，日志中可见以 SACK 左沿与位掩码反馈接收状态。}
+    \label{fig:receiver}
+\end{figure}
+
+\subsection{Router 测试}
+课程提供的 Router 部署于发送端与接收端之间，对来自发送端的报文施加丢包与延时，再将报文转发至接收端；接收端返回的确认报文不经处理直接回传。Router 说明要求单包不超过 15000 字节。丢包率设为 5 时，日志显示 \texttt{Misscount :20}，表示每 20 个来自发送端的报文丢弃 1 个；延时单位为毫秒。本组实验在本机回环上按第~\ref{sec:ui} 节连接：接收端监听 \texttt{9103}，Router 监听 \texttt{127.0.0.1:9102} 并转发到 \texttt{127.0.0.1:9103}，发送端连接 Router 的 \texttt{9102}。延时为 3\,ms。两端自身的丢包率都是 0，报文丢失只来自 Router。窗口里用「选择文件」和「发送文件」送出样例，接收端用「保存」写出；下表的计时来自同一协议、同样以 8192 字节为段长的文件传输。
+
+调试阶段先用 32 字节负载传输 8192 字节，共 256 个 DATA 段，重传 13 次，耗时约 6.9\,s，接收内容与发送一致。序号 7 丢失后，SACK 左沿为 7，掩码依次为 \texttt{0x2}、\texttt{0x6}、\texttt{0xE}。相邻丢失序号间隔 19，与 \texttt{Misscount 20} 一致（选择重传产生的报文亦计入统计）。若对大文件全程沿用 32 字节分段，\texttt{3.jpg} 预计需数小时完成，且 Router 逐包写日志会使界面明显变慢。据此在正式文件测试中将单段负载上限调整为 8192 字节，段总长 8204 字节，仍满足转发限制。
+
+在相同 Router 参数下，四个测试文件均传输成功。接收端写回文件与原文件逐字节一致，SHA-256 摘要相同，校验和丢弃次数为 0。\texttt{helloworld.txt} 由两行文字反复组成，开头如下。
+
+\inputminted[firstline=1,lastline=8,linenos,firstnumber=1]{text}{testenv/out/helloworld.txt}
+
+三张图片经同一路径写回后仍可正常显示，见图~\ref{fig:cases}。字节数、用时和数据段数见表~\ref{tab:router}，重传次数见图~\ref{fig:routerbar}。
+
+\begin{figure}[htbp]
+    \centering
+    \begin{minipage}[t]{0.32\textwidth}
+        \centering
+        \includegraphics[width=\linewidth]{figure/case1.jpg}\\[0.4em]
+        \small \texttt{1.jpg}
+    \end{minipage}\hfill
+    \begin{minipage}[t]{0.32\textwidth}
+        \centering
+        \includegraphics[width=\linewidth]{figure/case2.jpg}\\[0.4em]
+        \small \texttt{2.jpg}
+    \end{minipage}\hfill
+    \begin{minipage}[t]{0.32\textwidth}
+        \centering
+        \includegraphics[width=\linewidth]{figure/case3.jpg}\\[0.4em]
+        \small \texttt{3.jpg}
+    \end{minipage}
+    \caption{接收端写回的三张测试图片。三份文件均与发送前的原图逐字节相同。}
+    \label{fig:cases}
+\end{figure}
+
+\begin{figure}[htbp]
+    \centering
+    \begin{tikzpicture}
+        \begin{axis}[
+            width=0.92\textwidth,
+            height=6.2cm,
+            ybar,
+            bar width=16pt,
+            ymin=0,
+            ylabel={重传次数},
+            symbolic x coords={helloworld.txt,1.jpg,2.jpg,3.jpg},
+            xtick=data,
+            nodes near coords,
+            every node near coord/.append style={font=\small},
+            tick label style={font=\small},
+            label style={font=\small},
+            enlarge x limits=0.18,
+        ]
+            \addplot coordinates {(helloworld.txt,11) (1.jpg,12) (2.jpg,38) (3.jpg,77)};
+        \end{axis}
+    \end{tikzpicture}
+    \caption{四个测试文件在 Router 上的重传次数。丢包率为 5\%，延时为 3\,ms。}
+    \label{fig:routerbar}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\caption{经 Router 转发的四个文件，丢包率 5\%，延时 3\,ms}
+\label{tab:router}
+\small
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{lrrrr}
+\toprule
+文件 & 字节 & 用时 & 数据段 & 重传 \\
+\midrule
+\texttt{helloworld.txt} & 1655808 & 8.084\,s & 203 & 11 \\
+\texttt{1.jpg} & 1857353 & 8.284\,s & 227 & 12 \\
+\texttt{2.jpg} & 5898505 & 32.760\,s & 721 & 38 \\
+\texttt{3.jpg} & 11968994 & 52.034\,s & 1462 & 77 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+重传次数约为 DATA 段数的二十分之一，与 \texttt{Misscount 20} 的设定相符；SACK 条数与 DATA 段数一致。丢失序号由位掩码指明后，经选择重传或超时重传补齐，文件内容仍按序完整交付。
+
+\section{结论}
+本文在用户空间基于 UDP 实现了具备连接管理、因特网校验和、固定窗口流水线传输及带位掩码选择确认的可靠传输协议，满足实验对差错检测、确认重传与流量控制的要求。环回测试在 20\% 丢包条件下能够按缺失序号完成重传，180 字节数据正确交付。窗口演示直观展示了失序到达时的 SACK 反馈与选择重传。Router 测试在 5\% 丢包、3\,ms 延时的链路条件下，使 \texttt{helloworld.txt} 与三张图片合计约 21.4\,MB 的数据完整传输，写回内容与原文件一致，表明协议在更接近真实网络的转发环境中仍能保持可靠性与按序交付能力。
+\end{document}
