@@ -103,8 +103,16 @@ namespace winrt::RdtReceiver::implementation
         drop_label.FontFamily(FontFamily{L"Microsoft YaHei UI"});
         drop_box_ = TextBox();
         drop_box_.Text(L"0");
-        drop_box_.Width(60);
+        drop_box_.Width(54);
         AutomationProperties::SetAutomationId(drop_box_, L"DropBox");
+        TextBlock window_label;
+        window_label.Text(L"窗口");
+        window_label.VerticalAlignment(VerticalAlignment::Center);
+        window_label.FontFamily(FontFamily{L"Microsoft YaHei UI"});
+        window_box_ = TextBox();
+        window_box_.Text(L"4");
+        window_box_.Width(54);
+        AutomationProperties::SetAutomationId(window_box_, L"WindowBox");
         listen_button_ = Button();
         listen_button_.Content(box_value(L"开始等待"));
         listen_button_.Click({this, &MainWindow::Listen_Click});
@@ -123,6 +131,8 @@ namespace winrt::RdtReceiver::implementation
         bar.Children().Append(port_box_);
         bar.Children().Append(drop_label);
         bar.Children().Append(drop_box_);
+        bar.Children().Append(window_label);
+        bar.Children().Append(window_box_);
         bar.Children().Append(listen_button_);
         bar.Children().Append(stop_button_);
         bar.Children().Append(save_button_);
@@ -149,7 +159,7 @@ namespace winrt::RdtReceiver::implementation
         root.Children().Append(received_panel);
 
         status_text_ = TextBlock();
-        status_text_.Text(L"未监听。窗口大小固定为 4。");
+        status_text_.Text(L"未监听。可设置接收窗口大小（1-32）。");
         status_text_.TextWrapping(TextWrapping::Wrap);
         status_text_.FontFamily(FontFamily{L"Microsoft YaHei UI"});
         AutomationProperties::SetAutomationId(status_text_, L"StatusText");
@@ -211,7 +221,15 @@ namespace winrt::RdtReceiver::implementation
             set_status(L"端口需要是 1 到 65535 的整数");
             return;
         }
+        const std::wstring win_text = window_box_.Text().c_str();
+        const unsigned long win = std::wcstoul(win_text.c_str(), &end, 10);
+        if (end == win_text.c_str() || *end != L'\0' || win == 0 || win > rdt::kMaxWindow)
+        {
+            set_status(L"接收窗口需要是 1 到 32 的整数");
+            return;
+        }
         receiver_.set_drop_percent(static_cast<int>(drop));
+        receiver_.set_window_size(static_cast<uint32_t>(win));
         std::wstring error;
         if (!receiver_.listen(static_cast<uint16_t>(port), error))
         {
@@ -224,6 +242,7 @@ namespace winrt::RdtReceiver::implementation
         stop_button_.IsEnabled(true);
         port_box_.IsEnabled(false);
         drop_box_.IsEnabled(false);
+        window_box_.IsEnabled(false);
     }
 
     void MainWindow::Stop_Click(IInspectable const&, RoutedEventArgs const&)
@@ -233,6 +252,7 @@ namespace winrt::RdtReceiver::implementation
         stop_button_.IsEnabled(false);
         port_box_.IsEnabled(true);
         drop_box_.IsEnabled(true);
+        window_box_.IsEnabled(true);
         set_status(L"已停止等待");
     }
 

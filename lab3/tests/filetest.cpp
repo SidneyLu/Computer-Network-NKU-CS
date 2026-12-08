@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -40,14 +41,20 @@ int wmain(int argc, wchar_t** argv)
     std::wcout << std::unitbuf;
     if (argc < 5)
     {
-        std::wcout << L"用法: rdt_filetest <路由器地址> <路由器端口> <接收端口> <文件> [输出文件]\n";
+        std::wcout << L"用法: rdt_filetest <路由器地址> <路由器端口> <接收端口> <文件> [输出文件] [发送窗口] [接收窗口]\n";
         return 2;
     }
     const std::string router = rdt::wide_to_utf8(argv[1]);
     const auto router_port = static_cast<uint16_t>(std::wcstoul(argv[2], nullptr, 10));
     const auto server_port = static_cast<uint16_t>(std::wcstoul(argv[3], nullptr, 10));
     const std::wstring input_path = argv[4];
-    const std::wstring output_path = argc >= 6 ? argv[5] : input_path + L".recv";
+    const std::wstring output_path = (argc >= 6 && std::wstring(argv[5]) != L"-") ? argv[5] : input_path + L".recv";
+    uint32_t send_win = argc >= 7 ? static_cast<uint32_t>(std::wcstoul(argv[6], nullptr, 10)) : rdt::kWindow;
+    if (send_win == 0) send_win = 1;
+    if (send_win > rdt::kMaxWindow) send_win = rdt::kMaxWindow;
+    uint32_t recv_win = argc >= 8 ? static_cast<uint32_t>(std::wcstoul(argv[7], nullptr, 10)) : send_win;
+    if (recv_win == 0) recv_win = 1;
+    if (recv_win > rdt::kMaxWindow) recv_win = rdt::kMaxWindow;
 
     const std::string message = read_file(input_path);
     if (message.empty())
@@ -55,7 +62,7 @@ int wmain(int argc, wchar_t** argv)
         std::wcout << L"读文件失败: " << input_path << L"\n";
         return 1;
     }
-    std::wcout << L"文件 " << input_path << L"  " << message.size() << L" 字节\n";
+    std::wcout << L"文件 " << input_path << L"  " << message.size() << L" 字节  发送窗口=" << send_win << L"  接收窗口=" << recv_win << L"\n";
 
     std::string received;
     received.reserve(message.size());
@@ -72,6 +79,7 @@ int wmain(int argc, wchar_t** argv)
                                     },
                                     [&] { closed = true; }});
     receiver.set_drop_percent(0);
+    receiver.set_window_size(recv_win);
     std::wstring error;
     if (!receiver.listen(server_port, error))
     {
@@ -83,6 +91,7 @@ int wmain(int argc, wchar_t** argv)
     rdt::ReliableSender sender({[](const std::wstring&) {}, [](const std::wstring& line) { std::wcout << L"[发送] " << line << L"\n"; }});
     sender.set_drop_percent(0);
     sender.set_payload_limit(8192);
+    sender.set_window_size(send_win);
     const auto started = std::chrono::steady_clock::now();
     if (!sender.connect(router, router_port, error))
     {
@@ -102,10 +111,15 @@ int wmain(int argc, wchar_t** argv)
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+    const double sec = elapsed > 0 ? static_cast<double>(elapsed) / 1000.0 : 0.001;
+    const double kbps = (static_cast<double>(message.size()) / 1024.0) / sec;
+    const double mbps = (static_cast<double>(message.size()) * 8.0) / sec / 1000000.0;
     const rdt::Stats sent = sender.stats();
     const rdt::Stats got = receiver.stats();
     const bool same = closed && received == message;
-    std::wcout << L"用时 " << elapsed << L" ms\n";
+    std::wcout << std::fixed << std::setprecision(2);
+    std::wcout << L"用时 " << elapsed << L" ms (" << std::setprecision(3) << (static_cast<double>(elapsed) / 1000.0) << L" s)\n";
+    std::wcout << std::setprecision(2) << L"平均吞吐率: " << kbps << L" KB/s (" << mbps << L" Mbps)\n";
     std::wcout << L"发送数据段: " << sent.data_sent << L"  重传: " << sent.retransmitted << L"  收到选择确认: " << sent.sack_received << L"\n";
     std::wcout << L"发出选择确认: " << got.sack_sent << L"  校验和丢弃: " << (sent.checksum_dropped + got.checksum_dropped) << L"\n";
     std::wcout << L"接收 " << received.size() << L" / " << message.size() << L"  关闭=" << closed << L"\n";

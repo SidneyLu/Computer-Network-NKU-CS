@@ -31,14 +31,14 @@
     \item 完成连接的建立与关闭，并处理校验和错误、对端复位、重传次数耗尽等异常情况；
     \item 采用因特网校验和完成差错检测；
     \item 支持流水线发送，用选择确认指明缺失的序号，并且只重传这些序号；
-    \item 将发送窗口与接收窗口设为相同的固定大小，实现流量控制。
+    \item 支持独立配置发送窗口与接收窗口大小（$1\sim 32$，默认 4），实现流量控制并观察窗口大小对传输性能的影响。
 \end{enumerate}
 业务数据只从发送端流向接收端，连接控制信息则在两个方向上交互。
 
 \section{实验环境}
 程序采用 C++17 编写，传输层使用 \texttt{SOCK\_DGRAM} 套接字，协议号为 \texttt{IPPROTO\_UDP}。套接字操作只调用 Winsock 的基本 API，包括 \texttt{WSAStartup}、\allowbreak\texttt{socket}、\allowbreak\texttt{bind}、\allowbreak\texttt{sendto}、\allowbreak\texttt{recvfrom}、\allowbreak\texttt{select}、\allowbreak\texttt{closesocket} 与 \texttt{inet\_pton}，没有使用 CSocket 之类的二次封装类。
 
-图形界面基于 WinUI 3 实现。编译环境为 Visual Studio 2022 Professional，平台工具集 v143，Windows SDK \texttt{10.0.22621.0}，Windows App SDK 1.6。可执行程序共四个：发送端 \texttt{rdt\_sender.exe}（\texttt{bin/sender}）、接收端 \texttt{rdt\_receiver.exe}（\texttt{bin/receiver}）、环回测试 \texttt{rdt\_loopback.exe}（\texttt{bin/loopback}），以及经 Router 转发的文件测试 \texttt{rdt\_filetest.exe}（\texttt{bin/filetest}）。课程测试环境提供 Router 程序，以及 \texttt{helloworld.txt}、\texttt{1.jpg}、\texttt{2.jpg}、\texttt{3.jpg} 等样例文件。
+图形界面基于 WinUI 3 实现。编译环境为 Visual Studio 2022 Professional，平台工具集 v143，Windows SDK \texttt{10.0.22621.0}，Windows App SDK 1.6。可执行程序共三个：发送端 \texttt{rdt\_sender.exe}（\texttt{bin/sender}，同时支持图形界面演示与 \texttt{--filetest} 命令行文件测试）、接收端 \texttt{rdt\_receiver.exe}（\texttt{bin/receiver}）以及环回测试 \texttt{rdt\_loopback.exe}（\texttt{bin/loopback}）。课程测试环境提供 Router 程序，以及 \texttt{helloworld.txt}、\texttt{1.jpg}、\texttt{2.jpg}、\texttt{3.jpg} 等样例文件。
 
 \section{协议设计}
 \subsection{设计目标与基本约定}
@@ -47,13 +47,13 @@ UDP 只提供无连接、不可靠的数据报服务，报文可能丢失、重�
 \begin{enumerate}[leftmargin=2em]
     \item 业务数据只从发送端流向接收端。SYN、SYNACK、ACK、SACK、FIN、FINACK 和 RST 在两个方向上交换，接收端不向发送端发送 DATA。
     \item 可靠性由序号、选择确认和重传共同保证。接收端只按序把字节交给应用，失序数据先缓存在接收窗口内。
-    \item 流量控制使用固定窗口。发送窗口与接收窗口大小同为 $W=4$，发送端未确认段的数量不超过 4。
+    \item 流量控制使用滑动窗口。发送窗口 $W_s$ 与接收窗口 $W_r$ 默认同为 4，且支持在 $1\sim 32$ 范围内独立设置（受 32 位 SACK 位掩码长度限制），发送端未确认段的数量不超过 $W_s$。
     \item 差错检测覆盖整个段。校验失败的段在进入状态机之前就被丢弃，连接状态保持不变。
 \end{enumerate}
 
 协议有两个实体。接收端先在约定端口上等待，发送端则绑定临时端口，并把对端地址固定为接收端或实验用的 Router。初始序号取常数 1，记为 $S_0$；采用固定初值后，日志中的窗口边界每次都从同一位置开始，便于核对握手、数据传输与关闭三个阶段是否衔接。序号空间为 32 位无符号整数，比较时按模 $2^{32}$ 回绕处理；本实验传输的数据量远小于序号空间，不会出现回绕。
 
-发送端维护发送窗口左沿 $send\_base$ 和下一待分配序号 $next\_seq$，窗口写成左闭右开区间 $[send\_base,\ send\_base+W)$。接收端维护接收窗口左沿 $rcv\_base$，窗口为 $[rcv\_base,\ rcv\_base+W)$；$rcv\_base$ 的含义是下一个尚未按序交付的序号。
+发送端维护发送窗口左沿 $send\_base$ 和下一待分配序号 $next\_seq$，窗口写成左闭右开区间 $[send\_base,\ send\_base+W_s)$。接收端维护接收窗口左沿 $rcv\_base$，窗口为 $[rcv\_base,\ rcv\_base+W_r)$；$rcv\_base$ 的含义是下一个尚未按序交付的序号。
 
 \subsection{段格式}
 每个 UDP 载荷恰好承载一个可靠传输段。段头长 12 字节，多字节整数一律采用网络字节序。负载最长 8192 字节，段全长不超过课程 Router 的 15000 字节转发上限。环回测试与窗口演示把单段负载上限设为 32 字节，从而把一次应用层发送拆成多个段，使流水线与选择确认过程都能出现在日志中；经 Router 传输实验文件时，再把该上限提高到 8192 字节，以减少报文数量。
@@ -285,9 +285,9 @@ lab3/
 
 \subsection{界面与使用方法}
 \label{sec:ui}
-发送端窗口分为两行操作区。第一行是地址、端口与丢包率输入框，以及「建立连接」「发送」「关闭连接」三个按钮；第二行是「选择文件」与「发送文件」，右侧显示已选文件名。中部的文本框只用于「发送」，「发送文件」则从磁盘读取 txt、jpg、jpeg 或 png 文件。文件内容前附加 8 字节标记 \texttt{RDT1FILE}、文件名长度与文件名，接收端据此还原文件名并区分图片与文本。默认端口为 9103，发送端的默认丢包率为 20\%。
+发送端窗口分为两行操作区。第一行是地址、端口、丢包率与「窗口」输入框（支持 $1\sim 32$，默认 4），以及「建立连接」「发送」「关闭连接」三个按钮；第二行是「选择文件」与「发送文件」，右侧显示已选文件名。中部的文本框只用于「发送」，「发送文件」则从磁盘读取 txt、jpg、jpeg 或 png 文件。文件内容前附加 8 字节标记 \texttt{RDT1FILE}、文件名长度与文件名，接收端据此还原文件名并区分图片与文本。默认端口为 9103，发送端的默认丢包率为 20\%。每次数据发送并全部确认后，状态栏和日志区会自动显示本次传输的字节数、传输用时（s）以及平均吞吐率（KB/s 与 Mbps）。此外，\texttt{rdt\_sender.exe} 也并入了命令行文件测试模式（\texttt{--filetest}），可直接指定 Router 地址端口、接收端口、测试文件与发送/接收窗口大小完成自动化测试。
 
-接收端窗口包含端口、丢包率输入框，以及「开始等待」「停止」「保存」三个按钮。收到输入框文本时，上方显示按序拼接出的文字；收到带文件标记的数据后，文本文件显示正文，图片显示预览，状态行给出原文件名与字节数。点「保存」即可把去掉标记后的内容写入所选路径，建议文件名沿用发送端的原名。接收端的默认丢包率为 0。
+接收端窗口包含端口、丢包率与「窗口」输入框（支持 $1\sim 32$，默认 4），以及「开始等待」「停止」「保存」三个按钮。收到输入框文本时，上方显示按序拼接出的文字；收到带文件标记的数据后，文本文件显示正文，图片显示预览，状态行与日志给出原文件名、字节数以及接收用时和平均吞吐率。点「保存」即可把去掉标记后的内容写入所选路径，建议文件名沿用发送端的原名。接收端的默认丢包率为 0。
 
 在本机直接互传时，两端填写相同的端口：先在接收端点「开始等待」，再在发送端点「建立连接」。发送文字时点「发送」；发送样例文件时先点「选择文件」，再点「发送文件」，最后点「关闭连接」。经 Router 转发时，接收端仍监听 9103，丢包率填 0。Router 的地址与端口分别填 \texttt{127.0.0.1} 和 \texttt{9102}，服务器地址与端口填 \texttt{127.0.0.1} 和 \texttt{9103}，丢包率与延时按实验要求填写后点「确定」；此后再修改丢包率或延时只需点「修改」，但地址与端口在第一次确定之后不能再改。发送端地址填 \texttt{127.0.0.1}，端口填 \texttt{9102}，丢包率填 0，使报文的丢失与延时只来自 Router。单段长度不超过 Router 的 15000 字节上限。
 
@@ -390,33 +390,101 @@ lab3/
             label style={font=\small},
             enlarge x limits=0.18,
         ]
-            \addplot coordinates {(helloworld.txt,11) (1.jpg,12) (2.jpg,38) (3.jpg,77)};
+            \addplot coordinates {(helloworld.txt,10) (1.jpg,12) (2.jpg,37) (3.jpg,78)};
         \end{axis}
     \end{tikzpicture}
-    \caption{四个测试文件在 Router 上的重传次数。丢包率为 5\%，延时为 3\,ms。}
+    \caption{四个测试文件在 Router 上的重传次数。丢包率为 5\%，延时为 3\,ms，$W_s=W_r=4$。}
     \label{fig:routerbar}
 \end{figure}
 
 \begin{table}[htbp]
 \centering
-\caption{经 Router 转发的四个文件，丢包率 5\%，延时 3\,ms}
+\caption{经 Router 转发的四个文件，丢包率 5\%，延时 3\,ms，$W_s=W_r=4$}
 \label{tab:router}
 \small
 \setlength{\tabcolsep}{5pt}
-\begin{tabular}{lrrrr}
+\begin{tabular}{lrrrrr}
 \toprule
-文件 & 字节 & 用时 & 数据段 & 重传 \\
+文件 & 字节 & 用时 & 平均吞吐率 & 数据段 & 重传 \\
 \midrule
-\texttt{helloworld.txt} & 1655808 & 8.084\,s & 203 & 11 \\
-\texttt{1.jpg} & 1857353 & 8.284\,s & 227 & 12 \\
-\texttt{2.jpg} & 5898505 & 32.760\,s & 721 & 38 \\
-\texttt{3.jpg} & 11968994 & 52.034\,s & 1462 & 77 \\
+\texttt{helloworld.txt} & 1655808 & 4.208\,s & 384.27\,KB/s（3.15\,Mbps） & 203 & 10 \\
+\texttt{1.jpg} & 1857353 & 7.526\,s & 241.01\,KB/s（1.97\,Mbps） & 227 & 12 \\
+\texttt{2.jpg} & 5898505 & 23.797\,s & 242.06\,KB/s（1.98\,Mbps） & 721 & 37 \\
+\texttt{3.jpg} & 11968994 & 48.979\,s & 238.64\,KB/s（1.95\,Mbps） & 1462 & 78 \\
 \bottomrule
 \end{tabular}
 \end{table}
 
 重传次数约为 DATA 段数的二十分之一，与 \texttt{Misscount 20} 的设定相符，SACK 条数也与 DATA 段数一致。丢失的序号由位掩码指明后，经选择重传或超时重传补齐，文件内容依然按序完整交付。
 
+\subsection{不同发送窗口与接收窗口对传输性能的影响}
+为观察发送窗口 $W_s$ 与接收窗口 $W_r$ 大小对传输性能的影响，在相同 Router 测试环境（丢包率 5\%、延时 3\,ms、单段负载上限 8192 字节）下，使用 \texttt{rdt\_sender.exe --filetest} 对测试文件 \texttt{1.jpg}（1857353 字节，227 个数据段）进行了 11 组不同窗口组合的对比实验，涵盖对称窗口（$W_s=W_r$）与非对称窗口（$W_s<W_r$ 及 $W_s>W_r$）。所有组别均完整通过校验并成功写回原文件，实测用时、平均吞吐率与重传次数见表~\ref{tab:window} 与图~\ref{fig:windowtp}。
+
+\begin{table}[htbp]
+\centering
+\caption{\texttt{1.jpg} 在不同发送/接收窗口组合下的传输性能（Router 丢包率 5\%，延时 3\,ms）}
+\label{tab:window}
+\small
+\setlength{\tabcolsep}{6pt}
+\begin{tabular}{ccrrrr}
+\toprule
+发送窗口 $W_s$ & 接收窗口 $W_r$ & 用时 & 平均吞吐率（KB/s） & 平均吞吐率（Mbps） & 重传次数 \\
+\midrule
+1 & 1 & 12.487\,s & 145.26 & 1.19 & 12 \\
+2 & 2 & 7.596\,s & 238.79 & 1.96 & 12 \\
+4 & 4 & 7.590\,s & 238.98 & 1.96 & 12 \\
+8 & 8 & 7.634\,s & 237.60 & 1.95 & 12 \\
+16 & 16 & 9.077\,s & 199.83 & 1.64 & 164 \\
+32 & 32 & 8.918\,s & 203.39 & 1.67 & 383 \\
+\midrule
+4 & 16 & 7.568\,s & 239.67 & 1.96 & 11 \\
+8 & 16 & 8.377\,s & 216.52 & 1.77 & 13 \\
+\midrule
+8 & 4 & 16.270\,s & 111.48 & 0.91 & 236 \\
+16 & 4 & 20.456\,s & 88.67 & 0.73 & 605 \\
+16 & 8 & 12.272\,s & 147.80 & 1.21 & 286 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+    \centering
+    \begin{tikzpicture}
+        \begin{axis}[
+            width=0.95\textwidth,
+            height=6.2cm,
+            ybar,
+            bar width=14pt,
+            ymin=0,
+            ymax=280,
+            ylabel={平均吞吐率（KB/s）},
+            symbolic x coords={1/1,2/2,4/4,8/8,16/16,32/32,4/16,8/16,8/4,16/4,16/8},
+            xtick=data,
+            x tick label style={rotate=30,anchor=east,font=\small},
+            nodes near coords,
+            every node near coord/.append style={font=\scriptsize},
+            tick label style={font=\small},
+            label style={font=\small},
+            enlarge x limits=0.08,
+        ]
+            \addplot coordinates {
+                (1/1,145.26) (2/2,238.79) (4/4,238.98) (8/8,237.60)
+                (16/16,199.83) (32/32,203.39) (4/16,239.67) (8/16,216.52)
+                (8/4,111.48) (16/4,88.67) (16/8,147.80)
+            };
+        \end{axis}
+    \end{tikzpicture}
+    \caption{不同发送/接收窗口组合 $W_s/W_r$ 下传输 \texttt{1.jpg} 的平均吞吐率对比。}
+    \label{fig:windowtp}
+\end{figure}
+
+结合协议机制与实验数据，可以观察到以下三点规律：
+\begin{enumerate}[leftmargin=2em]
+    \item \textbf{停等与流水线的差距（$W=1$ 与 $W=2\sim 8$）：}当 $W_s=W_r=1$ 时协议退化为停等协议，每次仅允许 1 个段在途，无法利用后续失序段触发 SACK 选择重传，丢失的 12 个段只能等待 400\,ms 超时重传，用时 12.487\,s、吞吐率仅 145.26\,KB/s。将窗口提高到 $2\sim 8$ 后，流水线与选择重传发挥作用，重传次数仍维持在理论丢包数 12 次左右，用时缩短至约 7.6\,s，平均吞吐率提升约 65\%（约 239\,KB/s）。
+    \item \textbf{窗口过大引发转发排队与虚假超时（$W=16, 32$）：}Router 对每个报文串行施加 3\,ms 延时并逐包刷新日志。当 $W_s=W_r=16$ 或 $32$ 时，突发发送的大量 8\,KB 报文在 Router 处排队，使往返确认时间接近甚至超过 400\,ms 的 RTO 阈值，诱发大量超时重传（164 次与 383 次），吞吐率反而回落至约 200\,KB/s。
+    \item \textbf{非对称窗口的影响（$W_s<W_r$ 与 $W_s>W_r$）：}当 $W_s<W_r$ 时（如 $(4,16)$、$(8,16)$），实际在途段数受限于 $\min(W_s,W_r)=W_s$，接收端不会发生窗口外丢弃，重传次数保持在 11$\sim$13 次，吞吐率接近对称小窗口的水平；而当 $W_s>W_r$ 时（如 $(8,4)$、$(16,4)$、$(16,8)$），发送端超前发出的段超出接收窗口 $[rcv\_base,\ rcv\_base+W_r)$ 而被接收端丢弃，无法通过 SACK 确认，只能反复等待超时重传，导致重传激增至 236$\sim$605 次，$(16,4)$ 组合下吞吐率骤降至 88.67\,KB/s（下降 63\%）。因此，合理的窗口设置应保证 $W_s \le W_r$，并在当前链路延时与 RTO 下选取适中的窗口（本环境中 $W_s=W_r=4$ 性能最优）。
+\end{enumerate}
+
 \section{结论}
-本文在用户空间基于 UDP 实现了一套具备连接管理、因特网校验和、固定窗口流水线传输以及带位掩码选择确认的可靠传输协议，满足实验对差错检测、确认重传与流量控制的要求。环回测试在 20\% 丢包条件下能够按缺失序号完成重传，180 字节数据正确交付；窗口演示直观呈现了失序到达时的 SACK 反馈与选择重传；Router 测试则在 5\% 丢包、3\,ms 延时的链路条件下，把 \texttt{helloworld.txt} 与三张图片合计约 21.4\,MB 的数据完整送达，写回内容与原文件一致。这些结果表明，协议在更接近真实网络的转发环境中仍能保持可靠性与按序交付能力。
+本文在用户空间基于 UDP 实现了一套具备连接管理、因特网校验和、可配置窗口流水线传输以及带位掩码选择确认的可靠传输协议，并实现了传输时间与平均吞吐率的实时统计与展示。环回测试在 20\% 丢包条件下能够按缺失序号完成重传，180 字节数据正确交付；窗口演示直观呈现了失序到达时的 SACK 反馈与选择重传；Router 测试在 5\% 丢包、3\,ms 延时的链路条件下，完整传输了 \texttt{helloworld.txt} 与三张图片合计约 21.4\,MB 的数据，并定量对比了 11 组不同发送/接收窗口组合对传输用时、重传次数与平均吞吐率的影响，验证了流水线与窗口匹配在可靠传输中的关键作用。
 \end{document}

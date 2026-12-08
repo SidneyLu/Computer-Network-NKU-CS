@@ -71,6 +71,7 @@
     <ClInclude Include="App.h" />
     <ClInclude Include="MainWindow.h" />
     <ClInclude Include="..\shared\protocol.h" />
+    <ClInclude Include="..\shared\receiver.h" />
     <ClInclude Include="..\shared\sender.h" />
   </ItemGroup>
   <ItemGroup>
@@ -91,6 +92,9 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\shared\sender.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\shared\receiver.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="$(GeneratedFilesDir)module.g.cpp" />

@@ -23,8 +23,11 @@ public:
 
     void set_drop_percent(int percent);
     void set_payload_limit(std::size_t limit);
+    void set_window_size(uint32_t window);
+    uint32_t window_size() const;
     bool connect(const std::string& host, uint16_t port, std::wstring& error);
     bool send(const std::string& bytes, std::wstring& error);
+    bool wait_idle(std::wstring& error);
     bool close(std::wstring& error);
     Stats stats() const;
 

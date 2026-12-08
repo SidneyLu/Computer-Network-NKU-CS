@@ -30,6 +30,7 @@ namespace winrt::RdtReceiver::implementation
 
         Microsoft::UI::Xaml::Controls::TextBox port_box_{nullptr};
         Microsoft::UI::Xaml::Controls::TextBox drop_box_{nullptr};
+        Microsoft::UI::Xaml::Controls::TextBox window_box_{nullptr};
         Microsoft::UI::Xaml::Controls::Button listen_button_{nullptr};
         Microsoft::UI::Xaml::Controls::Button stop_button_{nullptr};
         Microsoft::UI::Xaml::Controls::Button save_button_{nullptr};

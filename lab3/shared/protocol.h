@@ -24,6 +24,7 @@ constexpr std::size_t kHeaderSize = 12;
 constexpr std::size_t kMaxPayload = 8192;
 constexpr std::size_t kDefaultPayload = 32;
 constexpr uint32_t kWindow = 4;
+constexpr uint32_t kMaxWindow = 32;
 constexpr uint32_t kInitialSeq = 1;
 constexpr int kRtoMs = 400;
 constexpr int kMaxRetries = 12;
@@ -52,6 +53,8 @@ struct Stats {
     uint32_t sack_sent = 0;
     uint32_t sack_received = 0;
     uint32_t checksum_dropped = 0;
+    uint64_t data_bytes = 0;
+    uint64_t elapsed_ms = 0;
 };
 
 const wchar_t* type_name(Type type);

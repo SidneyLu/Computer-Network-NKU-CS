@@ -10,6 +10,7 @@
 #include <microsoft.ui.xaml.window.h>
 #include <shobjidl.h>
 
+#include <chrono>
 #include <cwchar>
 #include <filesystem>
 #include <fstream>
@@ -77,16 +78,20 @@ namespace winrt::RdtSender::implementation
         };
         host_box_ = TextBox();
         host_box_.Text(L"127.0.0.1");
-        host_box_.Width(140);
+        host_box_.Width(130);
         AutomationProperties::SetAutomationId(host_box_, L"HostBox");
         port_box_ = TextBox();
         port_box_.Text(L"9103");
-        port_box_.Width(80);
+        port_box_.Width(70);
         AutomationProperties::SetAutomationId(port_box_, L"PortBox");
         drop_box_ = TextBox();
         drop_box_.Text(L"20");
-        drop_box_.Width(60);
+        drop_box_.Width(54);
         AutomationProperties::SetAutomationId(drop_box_, L"DropBox");
+        window_box_ = TextBox();
+        window_box_.Text(L"4");
+        window_box_.Width(54);
+        AutomationProperties::SetAutomationId(window_box_, L"WindowBox");
         connect_button_ = Button();
         connect_button_.Content(box_value(L"建立连接"));
         connect_button_.Click({this, &MainWindow::Connect_Click});
@@ -107,6 +112,8 @@ namespace winrt::RdtSender::implementation
         bar.Children().Append(port_box_);
         bar.Children().Append(label(L"丢包%"));
         bar.Children().Append(drop_box_);
+        bar.Children().Append(label(L"窗口"));
+        bar.Children().Append(window_box_);
         bar.Children().Append(connect_button_);
         bar.Children().Append(send_button_);
         bar.Children().Append(close_button_);
@@ -125,15 +132,21 @@ namespace winrt::RdtSender::implementation
         send_file_button_.IsEnabled(false);
         send_file_button_.Click({this, &MainWindow::SendFile_Click});
         AutomationProperties::SetAutomationId(send_file_button_, L"SendFileButton");
+        filetest_button_ = Button();
+        filetest_button_.Content(box_value(L"一键测试"));
+        filetest_button_.IsEnabled(false);
+        filetest_button_.Click({this, &MainWindow::Filetest_Click});
+        AutomationProperties::SetAutomationId(filetest_button_, L"FiletestButton");
         file_label_ = TextBlock();
         file_label_.Text(L"未选择文件。可发送 txt、jpg、png。");
         file_label_.VerticalAlignment(VerticalAlignment::Center);
         file_label_.TextTrimming(TextTrimming::CharacterEllipsis);
-        file_label_.MaxWidth(460);
+        file_label_.MaxWidth(380);
         file_label_.FontFamily(FontFamily{L"Microsoft YaHei UI"});
         AutomationProperties::SetAutomationId(file_label_, L"FileLabel");
         file_bar.Children().Append(pick_button_);
         file_bar.Children().Append(send_file_button_);
+        file_bar.Children().Append(filetest_button_);
         file_bar.Children().Append(file_label_);
         root.Children().Append(file_bar);
 
@@ -147,7 +160,7 @@ namespace winrt::RdtSender::implementation
         root.Children().Append(message_box_);
 
         status_text_ = TextBlock();
-        status_text_.Text(L"未连接。窗口大小固定为 4。");
+        status_text_.Text(L"未连接。可设置发送窗口大小（1-32）。");
         status_text_.TextWrapping(TextWrapping::Wrap);
         status_text_.FontFamily(FontFamily{L"Microsoft YaHei UI"});
         AutomationProperties::SetAutomationId(status_text_, L"StatusText");
@@ -213,12 +226,30 @@ namespace winrt::RdtSender::implementation
         return static_cast<int>(value);
     }
 
+    int MainWindow::window_size()
+    {
+        const std::wstring text = window_box_.Text().c_str();
+        wchar_t* end = nullptr;
+        const unsigned long value = std::wcstoul(text.c_str(), &end, 10);
+        if (end == text.c_str() || *end != L'\0' || value == 0 || value > rdt::kMaxWindow)
+        {
+            return -1;
+        }
+        return static_cast<int>(value);
+    }
+
     void MainWindow::Connect_Click(IInspectable const&, RoutedEventArgs const&)
     {
         const int drop = drop_percent();
         if (drop < 0)
         {
             set_status(L"丢包率需要是 0 到 80 的整数");
+            return;
+        }
+        const int win = window_size();
+        if (win < 0)
+        {
+            set_status(L"发送窗口需要是 1 到 32 的整数");
             return;
         }
         const std::wstring host = host_box_.Text().c_str();
@@ -230,7 +261,9 @@ namespace winrt::RdtSender::implementation
             return;
         }
         sender_.set_drop_percent(drop);
+        sender_.set_window_size(static_cast<uint32_t>(win));
         connect_button_.IsEnabled(false);
+        window_box_.IsEnabled(false);
         join_task();
         task_ = std::thread([this, host, port] {
             std::wstring error;
@@ -240,10 +273,12 @@ namespace winrt::RdtSender::implementation
                 {
                     set_status(error);
                     connect_button_.IsEnabled(true);
+                    window_box_.IsEnabled(true);
                     return;
                 }
                 send_button_.IsEnabled(true);
                 send_file_button_.IsEnabled(!file_path_.empty());
+                filetest_button_.IsEnabled(!file_path_.empty());
                 close_button_.IsEnabled(true);
             });
         });
@@ -302,6 +337,7 @@ namespace winrt::RdtSender::implementation
                     file_path_ = path;
                     file_label_.Text(name);
                     send_file_button_.IsEnabled(send_button_.IsEnabled());
+                    filetest_button_.IsEnabled(send_button_.IsEnabled());
                 });
             });
         }
@@ -350,10 +386,86 @@ namespace winrt::RdtSender::implementation
         });
     }
 
+    void MainWindow::Filetest_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (file_path_.empty())
+        {
+            set_status(L"请先选择测试文件");
+            return;
+        }
+        const std::wstring path = file_path_;
+        send_button_.IsEnabled(false);
+        send_file_button_.IsEnabled(false);
+        filetest_button_.IsEnabled(false);
+        close_button_.IsEnabled(false);
+        pick_button_.IsEnabled(false);
+        set_status(L"正在通过现有连接进行文件测试...");
+
+        join_task();
+        task_ = std::thread([this, path] {
+            auto restore_ui = [this](bool still_open) {
+                post([this, still_open] {
+                    pick_button_.IsEnabled(true);
+                    send_button_.IsEnabled(still_open);
+                    send_file_button_.IsEnabled(still_open && !file_path_.empty());
+                    filetest_button_.IsEnabled(still_open && !file_path_.empty());
+                    close_button_.IsEnabled(still_open);
+                    if (!still_open)
+                    {
+                        connect_button_.IsEnabled(true);
+                        window_box_.IsEnabled(true);
+                    }
+                });
+            };
+
+            std::ifstream input(std::filesystem::path(path), std::ios::binary);
+            std::string body((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+            if (!input && body.empty())
+            {
+                post([this] { set_status(L"读取文件失败"); });
+                restore_ui(true);
+                return;
+            }
+            const std::wstring name = std::filesystem::path(path).filename().wstring();
+            post([this, name, bytes = body.size()] {
+                append_log(L"开始一键测试（复用当前连接）：" + name + L"，" + std::to_wstring(bytes) + L" 字节");
+            });
+
+            sender_.set_payload_limit(rdt::kMaxPayload);
+            std::wstring error;
+            if (!sender_.send(rdt::frame_file(path, body), error) || !sender_.wait_idle(error))
+            {
+                post([this, error] {
+                    append_log(L"一键测试失败: " + error);
+                    set_status(L"一键测试失败: " + error);
+                });
+                restore_ui(false);
+                return;
+            }
+
+            const rdt::Stats st = sender_.stats();
+            const double sec = st.elapsed_ms > 0 ? static_cast<double>(st.elapsed_ms) / 1000.0 : 0.001;
+            const double kbps = (static_cast<double>(body.size()) / 1024.0) / sec;
+            const double mbps = (static_cast<double>(body.size()) * 8.0) / sec / 1000000.0;
+            wchar_t summary[256];
+            swprintf_s(summary,
+                       L"一键测试完成：%s（%llu 字节），用时 %.3f s，平均吞吐率 %.2f KB/s (%.2f Mbps)，数据段 %u，重传 %u",
+                       name.c_str(), static_cast<unsigned long long>(body.size()),
+                       static_cast<double>(st.elapsed_ms) / 1000.0, kbps, mbps, st.data_sent, st.retransmitted);
+            std::wstring summary_str(summary);
+            post([this, summary_str] {
+                append_log(summary_str);
+                set_status(summary_str);
+            });
+            restore_ui(true);
+        });
+    }
+
     void MainWindow::Close_Click(IInspectable const&, RoutedEventArgs const&)
     {
         send_button_.IsEnabled(false);
         send_file_button_.IsEnabled(false);
+        filetest_button_.IsEnabled(false);
         close_button_.IsEnabled(false);
         join_task();
         task_ = std::thread([this] {
@@ -361,6 +473,7 @@ namespace winrt::RdtSender::implementation
             const bool ok = sender_.close(error);
             post([this, ok, error] {
                 connect_button_.IsEnabled(true);
+                window_box_.IsEnabled(true);
                 if (!ok)
                 {
                     set_status(error);

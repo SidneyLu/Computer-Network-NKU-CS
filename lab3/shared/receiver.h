@@ -24,6 +24,8 @@ public:
     ReliableReceiver& operator=(const ReliableReceiver&) = delete;
 
     void set_drop_percent(int percent);
+    void set_window_size(uint32_t window);
+    uint32_t window_size() const;
     bool listen(uint16_t port, std::wstring& error);
     void stop();
     Stats stats() const;

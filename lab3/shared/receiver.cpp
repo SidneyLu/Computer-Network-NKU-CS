@@ -2,6 +2,8 @@
 
 #include "udp_socket.h"
 
+#include <chrono>
+#include <cwchar>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -20,6 +22,7 @@ std::vector<uint8_t> mask_bytes(uint32_t mask)
 struct ReliableReceiver::Impl {
     ReceiverHandlers handlers;
     int drop_percent = 0;
+    uint32_t window_size = kWindow;
     std::mutex mu;
     std::thread worker;
     bool running = false;
@@ -43,9 +46,16 @@ struct ReliableReceiver::Impl {
 
     void loop(uint16_t port)
     {
+        uint32_t win = kWindow;
+        int drop = 0;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            win = window_size;
+            drop = drop_percent;
+        }
         UdpSocket udp;
         udp.set_accept_all(true);
-        udp.set_drop_percent(drop_percent);
+        udp.set_drop_percent(drop);
         udp.set_drop_log([this](const std::wstring& line) { log(line); });
         std::wstring error;
         if (!udp.bind_port(port, error))
@@ -61,10 +71,13 @@ struct ReliableReceiver::Impl {
         std::map<uint32_t, std::vector<uint8_t>> buffer;
         std::optional<uint32_t> fin_seq;
         std::optional<uint32_t> acked_fin;
+        bool has_data = false;
+        std::chrono::steady_clock::time_point transfer_start{};
+        uint64_t received_bytes = 0;
 
         auto send_sack = [&] {
             uint32_t mask = 0;
-            for (uint32_t bit = 0; bit < kWindow; ++bit)
+            for (uint32_t bit = 0; bit < win; ++bit)
             {
                 if (buffer.count(rcv_base + bit) != 0)
                 {
@@ -78,7 +91,7 @@ struct ReliableReceiver::Impl {
             udp.send_segment(sack);
             ++stats.sack_sent;
             wchar_t text[160];
-            swprintf_s(text, L"发送 SACK 左沿=%u 掩码=0x%X  接收窗口 [%u, %u)", rcv_base, mask, rcv_base, rcv_base + kWindow);
+            swprintf_s(text, L"发送 SACK 左沿=%u 掩码=0x%X  接收窗口 [%u, %u)", rcv_base, mask, rcv_base, rcv_base + win);
             log(text);
         };
 
@@ -86,6 +99,7 @@ struct ReliableReceiver::Impl {
             while (buffer.count(rcv_base) != 0)
             {
                 const std::vector<uint8_t>& chunk = buffer[rcv_base];
+                received_bytes += chunk.size();
                 if (handlers.on_data)
                 {
                     handlers.on_data(std::string(reinterpret_cast<const char*>(chunk.data()), chunk.size()));
@@ -100,9 +114,26 @@ struct ReliableReceiver::Impl {
             ack.type = Type::FinAck;
             ack.seq = seq;
             udp.send_segment(ack);
-            wchar_t text[80];
+            wchar_t text[180];
             swprintf_s(text, L"按序收到 FIN seq=%u，发送 FINACK", seq);
             log(text);
+            std::wstring done_status = L"连接已关闭，继续等待";
+            if (has_data)
+            {
+                const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - transfer_start).count();
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    stats.data_bytes = received_bytes;
+                    stats.elapsed_ms = static_cast<uint64_t>(ms);
+                }
+                const double sec = ms > 0 ? static_cast<double>(ms) / 1000.0 : 0.001;
+                const double kbps = (static_cast<double>(received_bytes) / 1024.0) / sec;
+                const double mbps = (static_cast<double>(received_bytes) * 8.0) / sec / 1000000.0;
+                swprintf_s(text, L"接收完成：%llu 字节，用时 %.3f s，平均吞吐率 %.2f KB/s (%.2f Mbps)",
+                           static_cast<unsigned long long>(received_bytes), static_cast<double>(ms) / 1000.0, kbps, mbps);
+                log(text);
+                done_status = std::wstring(L"连接已关闭，继续等待（") + text + L"）";
+            }
             if (handlers.on_closed)
             {
                 handlers.on_closed();
@@ -111,7 +142,9 @@ struct ReliableReceiver::Impl {
             connected = false;
             buffer.clear();
             fin_seq.reset();
-            status(L"连接已关闭，继续等待");
+            has_data = false;
+            received_bytes = 0;
+            status(done_status);
         };
 
         while (running)
@@ -151,15 +184,17 @@ struct ReliableReceiver::Impl {
                 buffer.clear();
                 fin_seq.reset();
                 acked_fin.reset();
+                has_data = false;
+                received_bytes = 0;
                 connected = true;
                 Segment reply;
                 reply.type = Type::SynAck;
                 reply.seq = segment.seq;
                 udp.send_segment(reply);
                 wchar_t text[96];
-                swprintf_s(text, L"收到 SYN seq=%u，发送 SYNACK，接收窗口 [%u, %u)", segment.seq, rcv_base, rcv_base + kWindow);
+                swprintf_s(text, L"收到 SYN seq=%u，发送 SYNACK，接收窗口 [%u, %u)", segment.seq, rcv_base, rcv_base + win);
                 log(text);
-                status(L"已连接，窗口大小 4");
+                status(L"已连接，接收窗口大小 " + std::to_wstring(win));
                 continue;
             }
             if (!connected)
@@ -173,7 +208,12 @@ struct ReliableReceiver::Impl {
             }
             if (segment.type == Type::Data)
             {
-                const bool inside = segment.seq >= rcv_base && segment.seq < rcv_base + kWindow;
+                if (!has_data)
+                {
+                    has_data = true;
+                    transfer_start = std::chrono::steady_clock::now();
+                }
+                const bool inside = segment.seq >= rcv_base && segment.seq < rcv_base + win;
                 if (inside && buffer.count(segment.seq) == 0)
                 {
                     buffer.emplace(segment.seq, segment.payload);
@@ -201,7 +241,7 @@ struct ReliableReceiver::Impl {
                     udp.send_segment(ack);
                     log(L"重复 FIN，再次发送 FINACK");
                 }
-                else if (segment.seq < rcv_base + kWindow)
+                else if (segment.seq < rcv_base + win)
                 {
                     fin_seq = segment.seq;
                     wchar_t text[96];
@@ -232,6 +272,26 @@ void ReliableReceiver::set_drop_percent(int percent)
 {
     std::lock_guard<std::mutex> lock(impl_->mu);
     impl_->drop_percent = percent;
+}
+
+void ReliableReceiver::set_window_size(uint32_t window)
+{
+    if (window == 0)
+    {
+        window = 1;
+    }
+    if (window > kMaxWindow)
+    {
+        window = kMaxWindow;
+    }
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    impl_->window_size = window;
+}
+
+uint32_t ReliableReceiver::window_size() const
+{
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    return impl_->window_size;
 }
 
 bool ReliableReceiver::listen(uint16_t port, std::wstring& error)

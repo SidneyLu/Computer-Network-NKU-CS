@@ -40,6 +40,7 @@ struct ReliableSender::Impl {
     SenderHandlers handlers;
     int drop_percent = 0;
     std::size_t payload_limit = kDefaultPayload;
+    uint32_t window_size = kWindow;
     std::mutex mu;
     std::condition_variable cv;
     std::thread worker;
@@ -51,6 +52,9 @@ struct ReliableSender::Impl {
     Phase phase = Phase::Idle;
     std::wstring error;
     std::vector<uint8_t> pending;
+    bool transfer_active = false;
+    Clock::time_point transfer_start{};
+    uint64_t transfer_bytes = 0;
     Stats stats{};
 
     void log(const std::wstring& line)
@@ -71,18 +75,31 @@ struct ReliableSender::Impl {
 
     void finish(Phase next, const std::wstring& message)
     {
+        std::wstring done_status = L"连接已关闭";
         {
             std::lock_guard<std::mutex> lock(mu);
             phase = next;
             error = message;
             close_requested = false;
             pending.clear();
+            transfer_active = false;
+            if (next == Phase::Done && stats.data_bytes > 0)
+            {
+                const double sec = stats.elapsed_ms > 0 ? static_cast<double>(stats.elapsed_ms) / 1000.0 : 0.001;
+                const double kbps = (static_cast<double>(stats.data_bytes) / 1024.0) / sec;
+                const double mbps = (static_cast<double>(stats.data_bytes) * 8.0) / sec / 1000000.0;
+                wchar_t buf[180];
+                swprintf_s(buf, L"连接已关闭（传输 %llu 字节，用时 %.3f s，平均吞吐率 %.2f KB/s / %.2f Mbps）",
+                           static_cast<unsigned long long>(stats.data_bytes),
+                           static_cast<double>(stats.elapsed_ms) / 1000.0, kbps, mbps);
+                done_status = buf;
+            }
         }
         if (!message.empty())
         {
             log(message);
         }
-        status(next == Phase::Done ? L"连接已关闭" : message);
+        status(next == Phase::Done ? done_status : message);
         cv.notify_all();
     }
 
@@ -91,11 +108,15 @@ struct ReliableSender::Impl {
         std::string host_copy;
         uint16_t port_copy = 0;
         int drop = 0;
+        uint32_t win = kWindow;
         {
             std::lock_guard<std::mutex> lock(mu);
             host_copy = host;
             port_copy = port;
             drop = drop_percent;
+            win = window_size;
+            transfer_active = false;
+            transfer_bytes = 0;
             stats = {};
         }
 
@@ -150,7 +171,7 @@ struct ReliableSender::Impl {
             }
             wchar_t text[160];
             swprintf_s(text, retransmission ? L"重传 %s seq=%u  发送窗口 [%u, %u)" : L"发送 %s seq=%u  发送窗口 [%u, %u)",
-                       type_name(type), seq, send_base, send_base + kWindow);
+                       type_name(type), seq, send_base, send_base + win);
             log(text);
         };
 
@@ -195,7 +216,7 @@ struct ReliableSender::Impl {
                         std::lock_guard<std::mutex> lock(mu);
                         phase = Phase::Open;
                     }
-                    status(L"已连接，窗口大小 4");
+                    status(L"已连接，发送窗口大小 " + std::to_wstring(win));
                     cv.notify_all();
                 }
                 else if (incoming.type == Type::Sack)
@@ -210,7 +231,7 @@ struct ReliableSender::Impl {
                             item.second.acked = true;
                         }
                     }
-                    for (uint32_t bit = 0; bit < kWindow; ++bit)
+                    for (uint32_t bit = 0; bit < kMaxWindow; ++bit)
                     {
                         if ((mask & (1u << bit)) == 0)
                         {
@@ -232,7 +253,7 @@ struct ReliableSender::Impl {
                         }
                     }
                     wchar_t text[160];
-                    swprintf_s(text, L"收到 SACK 左沿=%u 掩码=0x%X  发送窗口 [%u, %u)", sack_base, mask, send_base, send_base + kWindow);
+                    swprintf_s(text, L"收到 SACK 左沿=%u 掩码=0x%X  发送窗口 [%u, %u)", sack_base, mask, send_base, send_base + win);
                     log(text);
                     for (auto& item : flight)
                     {
@@ -324,7 +345,7 @@ struct ReliableSender::Impl {
             {
                 std::lock_guard<std::mutex> lock(mu);
                 closing = close_requested;
-                while (!fin_sent && next_seq < send_base + kWindow && !pending.empty())
+                while (!fin_sent && next_seq < send_base + win && !pending.empty())
                 {
                     const std::size_t limit = payload_limit == 0 || payload_limit > kMaxPayload ? kDefaultPayload : payload_limit;
                     const std::size_t size = pending.size() < limit ? pending.size() : limit;
@@ -345,8 +366,29 @@ struct ReliableSender::Impl {
                     udp.send_segment(segment);
                     wchar_t text[160];
                     swprintf_s(text, L"发送 DATA seq=%u len=%u  发送窗口 [%u, %u)", seq, static_cast<unsigned>(packet.payload.size()), send_base,
-                               send_base + kWindow);
+                               send_base + win);
                     log(text);
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                if (transfer_active && pending.empty() && flight.empty())
+                {
+                    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - transfer_start).count();
+                    stats.data_bytes = transfer_bytes;
+                    stats.elapsed_ms = static_cast<uint64_t>(ms);
+                    const double sec = ms > 0 ? static_cast<double>(ms) / 1000.0 : 0.001;
+                    const double kbps = (static_cast<double>(transfer_bytes) / 1024.0) / sec;
+                    const double mbps = (static_cast<double>(transfer_bytes) * 8.0) / sec / 1000000.0;
+                    transfer_active = false;
+                    wchar_t summary[180];
+                    swprintf_s(summary, L"传输完成：%llu 字节，用时 %.3f s，平均吞吐率 %.2f KB/s (%.2f Mbps)",
+                               static_cast<unsigned long long>(stats.data_bytes),
+                               static_cast<double>(stats.elapsed_ms) / 1000.0, kbps, mbps);
+                    log(summary);
+                    status(summary);
+                    cv.notify_all();
                 }
             }
 
@@ -428,6 +470,26 @@ void ReliableSender::set_payload_limit(std::size_t limit)
     impl_->payload_limit = limit;
 }
 
+void ReliableSender::set_window_size(uint32_t window)
+{
+    if (window == 0)
+    {
+        window = 1;
+    }
+    if (window > kMaxWindow)
+    {
+        window = kMaxWindow;
+    }
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    impl_->window_size = window;
+}
+
+uint32_t ReliableSender::window_size() const
+{
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    return impl_->window_size;
+}
+
 bool ReliableSender::connect(const std::string& host, uint16_t port, std::wstring& error)
 {
     {
@@ -467,7 +529,29 @@ bool ReliableSender::send(const std::string& bytes, std::wstring& error)
         error = L"尚未连接";
         return false;
     }
+    if (!impl_->transfer_active)
+    {
+        impl_->transfer_active = true;
+        impl_->transfer_start = Clock::now();
+        impl_->transfer_bytes = 0;
+    }
+    impl_->transfer_bytes += bytes.size();
     impl_->pending.insert(impl_->pending.end(), bytes.begin(), bytes.end());
+    error.clear();
+    return true;
+}
+
+bool ReliableSender::wait_idle(std::wstring& error)
+{
+    std::unique_lock<std::mutex> lock(impl_->mu);
+    impl_->cv.wait(lock, [this] {
+        return !impl_->transfer_active || impl_->phase != Phase::Open || !impl_->running;
+    });
+    if (impl_->phase != Phase::Open)
+    {
+        error = impl_->error.empty() ? L"连接已断开" : impl_->error;
+        return false;
+    }
     error.clear();
     return true;
 }
