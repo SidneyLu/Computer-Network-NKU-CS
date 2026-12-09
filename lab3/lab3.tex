@@ -31,7 +31,7 @@
     \item 完成连接的建立与关闭，并处理校验和错误、对端复位、重传次数耗尽等异常情况；
     \item 采用因特网校验和完成差错检测；
     \item 支持流水线发送，用选择确认指明缺失的序号，并且只重传这些序号；
-    \item 支持独立配置发送窗口与接收窗口大小（$1\sim 32$，默认 4），实现流量控制并观察窗口大小对传输性能的影响。
+    \item 支持独立配置发送窗口与接收窗口大小（$1\sim 256$，默认 4），实现流量控制并观察窗口大小对传输性能的影响。
 \end{enumerate}
 业务数据只从发送端流向接收端，连接控制信息则在两个方向上交互。
 
@@ -47,7 +47,7 @@ UDP 只提供无连接、不可靠的数据报服务，报文可能丢失、重�
 \begin{enumerate}[leftmargin=2em]
     \item 业务数据只从发送端流向接收端。SYN、SYNACK、ACK、SACK、FIN、FINACK 和 RST 在两个方向上交换，接收端不向发送端发送 DATA。
     \item 可靠性由序号、选择确认和重传共同保证。接收端只按序把字节交给应用，失序数据先缓存在接收窗口内。
-    \item 流量控制使用滑动窗口。发送窗口 $W_s$ 与接收窗口 $W_r$ 默认同为 4，且支持在 $1\sim 32$ 范围内独立设置（受 32 位 SACK 位掩码长度限制），发送端未确认段的数量不超过 $W_s$。
+    \item 流量控制使用滑动窗口。发送窗口 $W_s$ 与接收窗口 $W_r$ 默认同为 4，且支持在 $1\sim 256$ 范围内独立设置（由变长 SACK 位图承载），发送端未确认段的数量不超过 $W_s$。
     \item 差错检测覆盖整个段。校验失败的段在进入状态机之前就被丢弃，连接状态保持不变。
 \end{enumerate}
 
@@ -104,7 +104,7 @@ UDP 只提供无连接、不可靠的数据报服务，报文可能丢失、重�
 \end{tabular}
 \end{table}
 
-SACK 的负载固定为 4 字节，内容为大端位掩码，详见第~\ref{sec:sack} 节；其余控制段的负载为空；DATA 的负载则是应用字节流的一个片段。
+SACK 的负载为覆盖当前接收窗口的变长位图（长度为 $\lceil W_r / 8 \rceil$ 字节），详见第~\ref{sec:sack} 节；其余控制段的负载为空；DATA 的负载则是应用字节流的一个片段。
 
 \inputminted[firstline=20,lastline=40,linenos,firstnumber=20]{cpp}{shared/protocol.h}
 
@@ -113,11 +113,11 @@ SACK 的负载固定为 4 字节，内容为大端位掩码，详见第~\ref{sec
 
 该检查安排在状态机之前执行。校验和错误、协议标识不符、版本错误或长度不一致，都只增加丢弃计数并写入日志，不改变 $send\_base$、$rcv\_base$ 与连接所处的阶段；发送端仍按原定时器重传未被确认的段。这样一来，Router 或链路上出现的比特错误就不会被误当作合法的确认或数据。
 
-\inputminted[firstline=32,lastline=49,linenos,firstnumber=32]{cpp}{shared/protocol.cpp}
+\inputminted[firstline=57,lastline=79,linenos,firstnumber=57]{cpp}{shared/protocol.cpp}
 
 编码时依次写入协议标识、版本、类型、序号和长度，校验和位置暂置为 0，拷入负载后再回填计算结果；解码则按协议标识、版本、整段校验和、负载长度的顺序逐项检查。
 
-\inputminted[firstline=80,lastline=110,linenos,firstnumber=80]{cpp}{shared/protocol.cpp}
+\inputminted[firstline=114,lastline=132,linenos,firstnumber=114]{cpp}{shared/protocol.cpp}
 
 \subsection{连接建立}
 接收端在进入已连接状态之前只接受 SYN。发送端发出 SYN 后，把该段记入未确认段表，序号为 $S_0$，发送窗口为 $[S_0,\ S_0+W)$；当 $S_0=1$、$W=4$ 时，该区间为 $[1,5)$。
@@ -143,7 +143,7 @@ SACK 的负载固定为 4 字节，内容为大端位掩码，详见第~\ref{sec
 \label{sec:sack}
 每处理完一个 DATA，接收端就发送一条 SACK，它同时携带累积确认信息与选择确认信息。
 
-SACK 的序号字段等于 $rcv\_base$，发送端据此把所有序号小于该值的未确认段标记为已确认，这就是累积确认。负载的 4 个字节按大端解释为位掩码 $M$：第 $i$ 位（$i=0,1,2,3$）为 1，表示序号 $rcv\_base+i$ 已存入接收缓存，但因前面仍有空缺而尚未交付。$i=0$ 对应 $rcv\_base$ 本身，该位为 1 只会出现在空缺刚被补齐、交付循环尚未取走该段的瞬间；正常情况下发出的 SACK 中，左沿上的段已经交付，第 0 位为 0。掩码为 0 表示左沿之后不存在失序段。
+SACK 的序号字段等于 $rcv\_base$，发送端据此把所有序号小于该值的未确认段标记为已确认，这就是累积确认。负载为按字节排列的变长位图（共 $\lceil W_r / 8 \rceil$ 字节）：第 $i$ 位（即第 $\lfloor i/8 \rfloor$ 字节的第 $i \bmod 8$ 位，$0 \le i < W_r$）为 1，表示序号 $rcv\_base+i$ 已存入接收缓存，但因前面仍有空缺而尚未交付。$i=0$ 对应 $rcv\_base$ 本身，该位为 1 只会出现在空缺刚被补齐、交付循环尚未取走该段的瞬间；正常情况下发出的 SACK 中，左沿上的段已经交付，第 0 位为 0。掩码为 0 表示左沿之后不存在失序段。
 
 \begin{table}[htbp]
 \centering
@@ -166,9 +166,9 @@ SACK 的序号字段等于 $rcv\_base$，发送端据此把所有序号小于该
 
 发送端处理一条 SACK 时，先按左沿与掩码更新未确认段表，再滑动 $send\_base$。滑动只删除左沿处已确认的段，一次可以连续滑过多个段。随后检查空缺：如果某个未确认序号小于“已确认序号的最大值加 1”，说明它后面的段已被掩码确认，该序号即为选择重传的对象。每个这样的空缺只触发一次快速重传，以免同一条 SACK 多次到达引起重传风暴；快速重传若再次丢失，则由超时重传负责补上。
 
-\inputminted[firstline=65,lastline=83,linenos,firstnumber=65]{cpp}{shared/receiver.cpp}
+\inputminted[firstline=75,lastline=94,linenos,firstnumber=75]{cpp}{shared/receiver.cpp}
 
-\inputminted[firstline=200,lastline=252,linenos,firstnumber=200]{cpp}{shared/sender.cpp}
+\inputminted[firstline=226,lastline=295,linenos,firstnumber=226]{cpp}{shared/sender.cpp}
 
 \subsection{确认重传}
 \label{sec:retx}

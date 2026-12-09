@@ -10,20 +10,11 @@
 #include <thread>
 
 namespace rdt {
-namespace {
-
-// 将 32 位 SACK 位掩码按大端序编码为 4 字节负载
-std::vector<uint8_t> mask_bytes(uint32_t mask)
-{
-    return {static_cast<uint8_t>(mask >> 24), static_cast<uint8_t>(mask >> 16), static_cast<uint8_t>(mask >> 8), static_cast<uint8_t>(mask)};
-}
-
-}  // namespace
 
 struct ReliableReceiver::Impl {
     ReceiverHandlers handlers;            // 上层回调集合（日志、状态、数据交付、关闭通知）
     int drop_percent = 0;                 // 模拟接收端回传控制段的丢包率
-    uint32_t window_size = kWindow;       // 接收窗口大小（1~32，默认 4）
+    uint32_t window_size = kWindow;       // 接收窗口大小（1~256，默认 4）
     std::mutex mu;                        // 保护配置与统计字段的互斥锁
     std::thread worker;                   // 后台接收与状态机线程
     bool running = false;                 // 控制接收循环继续运行的标志
@@ -79,24 +70,26 @@ struct ReliableReceiver::Impl {
         std::chrono::steady_clock::time_point transfer_start{};  // 首包到达时间点
         uint64_t received_bytes = 0;      // 当前连接已按序交付的总字节数
 
-        // 构造并发送 SACK 段：seq 为接收窗口左沿，payload 为 32 位窗口缓存位掩码
+        // 构造并发送 SACK 段：seq 为接收窗口左沿，payload 为覆盖接收窗口的变长位图
         auto send_sack = [&] {
-            uint32_t mask = 0;            // 第 bit 位为 1 表示 rcv_base + bit 已在缓存中
+            const std::size_t bytes = (static_cast<std::size_t>(win) + 7) / 8;
+            std::vector<uint8_t> mask(bytes, 0);
             for (uint32_t bit = 0; bit < win; ++bit)
             {
                 if (buffer.count(rcv_base + bit) != 0)
                 {
-                    mask |= 1u << bit;    // 置位对应的失序缓存标志
+                    mask[bit / 8] |= static_cast<uint8_t>(1u << (bit % 8));
                 }
             }
             Segment sack;
             sack.type = Type::Sack;
             sack.seq = rcv_base;          // 左沿即期望收到的下一个按序序号
-            sack.payload = mask_bytes(mask);
+            sack.payload = std::move(mask);
             udp.send_segment(sack);       // 发送 SACK 控制段
             ++stats.sack_sent;            // 累计发出的 SACK 数量
-            wchar_t text[160];
-            swprintf_s(text, L"发送 SACK 左沿=%u 掩码=0x%X  接收窗口 [%u, %u)", rcv_base, mask, rcv_base, rcv_base + win);
+            const std::wstring mask_text = format_sack_mask(sack.payload);
+            wchar_t text[192];
+            swprintf_s(text, L"发送 SACK 左沿=%u 掩码=%ls  接收窗口 [%u, %u)", rcv_base, mask_text.c_str(), rcv_base, rcv_base + win);
             log(text);
         };
 

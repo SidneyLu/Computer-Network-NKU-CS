@@ -160,7 +160,7 @@ namespace winrt::RdtSender::implementation
         root.Children().Append(message_box_);
 
         status_text_ = TextBlock();
-        status_text_.Text(L"未连接。可设置发送窗口大小（1-32）。");
+        status_text_.Text(L"未连接。可设置发送窗口大小（1-" + std::to_wstring(rdt::kMaxWindow) + L"）。");
         status_text_.TextWrapping(TextWrapping::Wrap);
         status_text_.FontFamily(FontFamily{L"Microsoft YaHei UI"});
         AutomationProperties::SetAutomationId(status_text_, L"StatusText");
@@ -249,7 +249,7 @@ namespace winrt::RdtSender::implementation
         const int win = window_size();
         if (win < 0)
         {
-            set_status(L"发送窗口需要是 1 到 32 的整数");
+            set_status(L"发送窗口需要是 1 到 " + std::to_wstring(rdt::kMaxWindow) + L" 的整数");
             return;
         }
         const std::wstring host = host_box_.Text().c_str();

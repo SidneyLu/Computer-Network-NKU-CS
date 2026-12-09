@@ -26,24 +26,13 @@ struct Packet {
 // 发送端连接生命周期状态
 enum class Phase { Idle, Connecting, Open, Done, Failed };
 
-// 从 SACK 段的 4 字节负载中按大端序解码 32 位选择确认位掩码
-uint32_t read_mask(const Segment& segment)
-{
-    if (segment.payload.size() < 4)
-    {
-        return 0;                         // 负载不足 4 字节时视为全 0 掩码
-    }
-    return (static_cast<uint32_t>(segment.payload[0]) << 24) | (static_cast<uint32_t>(segment.payload[1]) << 16) |
-           (static_cast<uint32_t>(segment.payload[2]) << 8) | segment.payload[3];
-}
-
 }  // namespace
 
 struct ReliableSender::Impl {
     SenderHandlers handlers;              // 上层回调（日志、状态栏）
     int drop_percent = 0;                 // 模拟发送丢包率（0~80%）
     std::size_t payload_limit = kDefaultPayload;  // 单段最大负载字节数（默认 32，文件模式 8192）
-    uint32_t window_size = kWindow;       // 发送窗口大小（1~32，默认 4）
+    uint32_t window_size = kWindow;       // 发送窗口大小（1~256，默认 4）
     std::mutex mu;                        // 保护共享状态与 pending 队列的互斥锁
     std::condition_variable cv;           // 用于阻塞 connect、wait_idle、close 与工作线程唤醒
     std::thread worker;                   // 发送端后台协议线程
@@ -110,7 +99,7 @@ struct ReliableSender::Impl {
         cv.notify_all();                  // 唤醒可能在 connect / wait_idle / close 中等待的线程
     }
 
-    // 单次完整连接会话：三次握手 -> 流水线与选择重传 -> 四/三步挥手关闭
+    // 单次完整连接会话：三次握手 -> 流水线与选择重传 -> 挥手关闭
     void session()
     {
         std::string host_copy;
@@ -238,7 +227,6 @@ struct ReliableSender::Impl {
                 {
                     ++stats.sack_received;
                     const uint32_t sack_base = incoming.seq;       // 接收端期望的下一个按序序号
-                    const uint32_t mask = read_mask(incoming);     // 32 位失序缓存位掩码
                     for (auto& item : flight)
                     {
                         // 序号小于 sack_base 的段均已被接收端按序交付
@@ -247,17 +235,30 @@ struct ReliableSender::Impl {
                             item.second.acked = true;
                         }
                     }
-                    for (uint32_t bit = 0; bit < kMaxWindow; ++bit)
+                    for (std::size_t byte_idx = 0; byte_idx < incoming.payload.size(); ++byte_idx)
                     {
-                        if ((mask & (1u << bit)) == 0)
+                        const uint8_t byte = incoming.payload[byte_idx];
+                        if (byte == 0)
                         {
                             continue;
                         }
-                        // 将位掩码指明已缓存的失序序号标记为已确认
-                        const auto found = flight.find(sack_base + bit);
-                        if (found != flight.end())
+                        for (uint32_t b = 0; b < 8; ++b)
                         {
-                            found->second.acked = true;
+                            if ((byte & (1u << b)) == 0)
+                            {
+                                continue;
+                            }
+                            const uint32_t offset = static_cast<uint32_t>(byte_idx * 8 + b);
+                            if (offset >= kMaxWindow)
+                            {
+                                break;
+                            }
+                            // 将位图指明已缓存的失序序号标记为已确认
+                            const auto found = flight.find(sack_base + offset);
+                            if (found != flight.end())
+                            {
+                                found->second.acked = true;
+                            }
                         }
                     }
                     slide();              // 推进发送窗口左沿
@@ -270,8 +271,9 @@ struct ReliableSender::Impl {
                             highest = item.first + 1;
                         }
                     }
-                    wchar_t text[160];
-                    swprintf_s(text, L"收到 SACK 左沿=%u 掩码=0x%X  发送窗口 [%u, %u)", sack_base, mask, send_base, send_base + win);
+                    const std::wstring mask_text = format_sack_mask(incoming.payload);
+                    wchar_t text[192];
+                    swprintf_s(text, L"收到 SACK 左沿=%u 掩码=%ls  发送窗口 [%u, %u)", sack_base, mask_text.c_str(), send_base, send_base + win);
                     log(text);
                     // 选择重传：仅对尚未确认、未触发过快速重传且序号低于 highest 的空洞段重传一次
                     for (auto& item : flight)

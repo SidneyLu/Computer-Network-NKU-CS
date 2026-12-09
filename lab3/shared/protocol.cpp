@@ -30,6 +30,30 @@ const wchar_t* type_name(Type type)
     return L"?";             // 未知段类型兜底返回
 }
 
+// 将 SACK 变长位图负载格式化为紧凑的十六进制字符串（如 0x0、0xE、0x1FF）
+std::wstring format_sack_mask(const std::vector<uint8_t>& payload)
+{
+    std::size_t last = payload.size();
+    while (last > 0 && payload[last - 1] == 0)
+    {
+        --last;
+    }
+    if (last == 0)
+    {
+        return L"0x0";
+    }
+    std::wstring hex = L"0x";
+    wchar_t buf[8];
+    swprintf_s(buf, L"%X", payload[last - 1]);
+    hex += buf;
+    for (std::size_t i = last - 1; i > 0; --i)
+    {
+        swprintf_s(buf, L"%02X", payload[i - 1]);
+        hex += buf;
+    }
+    return hex;
+}
+
 // 计算 16 位因特网校验和（反码求和）
 uint16_t internet_checksum(const uint8_t* data, std::size_t length)
 {

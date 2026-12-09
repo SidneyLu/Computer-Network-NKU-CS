@@ -159,7 +159,7 @@ namespace winrt::RdtReceiver::implementation
         root.Children().Append(received_panel);
 
         status_text_ = TextBlock();
-        status_text_.Text(L"未监听。可设置接收窗口大小（1-32）。");
+        status_text_.Text(L"未监听。可设置接收窗口大小（1-" + std::to_wstring(rdt::kMaxWindow) + L"）。");
         status_text_.TextWrapping(TextWrapping::Wrap);
         status_text_.FontFamily(FontFamily{L"Microsoft YaHei UI"});
         AutomationProperties::SetAutomationId(status_text_, L"StatusText");
@@ -225,7 +225,7 @@ namespace winrt::RdtReceiver::implementation
         const unsigned long win = std::wcstoul(win_text.c_str(), &end, 10);
         if (end == win_text.c_str() || *end != L'\0' || win == 0 || win > rdt::kMaxWindow)
         {
-            set_status(L"接收窗口需要是 1 到 32 的整数");
+            set_status(L"接收窗口需要是 1 到 " + std::to_wstring(rdt::kMaxWindow) + L" 的整数");
             return;
         }
         receiver_.set_drop_percent(static_cast<int>(drop));
